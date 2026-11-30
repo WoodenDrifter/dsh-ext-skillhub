@@ -1,0 +1,43 @@
+{
+  "name": "dsh-ext-skillhub",
+  "version": "1.1.2",
+  "description": "把本机技能与 MCP 连接器统一收进 dsh 的「拓展」，并提供输入框「本对话技能」胶囊。",
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "skillhub",
+    "skills",
+    "mcp"
+  ],
+  "files": [
+    "src/",
+    "locale/",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "main": "src/host.js",
+  "exports": {
+    ".": "./src/host.js",
+    "./client": "./src/client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-runtime"
+      ],
+      "platform": "web"
+    }
+  }
+}

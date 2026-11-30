@@ -1,0 +1,1979 @@
+// dsh-ext-skillhub：浏览器侧。
+//
+// 这个包不自己开侧栏，也不复制 skillhub 的前端组件。
+// 它向「拓展」注册一张卡，卡的二级页直接调用 @aa2246740/dsh-skillhub 的宿主接口：
+//   GET  /skillhub/catalog?layer=&folder=&sessionId=
+//   POST /skillhub/toggle
+//   GET  /skillhub/mcp/catalog?...
+//   POST /skillhub/mcp/toggle
+//
+// 控件全部自绘，只使用当前主题真实存在的 --dsw-alias-* token，并带兜底。
+// 这样不再依赖会漂移的 client-ui-primitives / useAnchoredPosition。
+window.__ModuleLoader__.load({
+  // id 必须与 package.json 的 name 完全一致
+  id: 'dsh-ext-skillhub',
+  factory: (require) => {
+    const React = require('react')
+    const ReactDOM = require('react-dom')
+    const { createElement: h, useCallback, useEffect, useMemo, useRef, useState } = React
+
+    const NS = 'dsh-ext-skillhub'
+    const BASE = '/skillhub'
+    const COLLECTION_KEY = 'dsh-extension.skillhub.collections.v1'
+
+    // 只用当前主题真实存在的 token，并带兜底；浅色/深色都能跟随。
+    const C = {
+      text: 'var(--dsw-alias-label-primary, #e6e6e8)',
+      text2: 'var(--dsw-alias-label-secondary, #b0b3b8)',
+      line: 'var(--dsw-alias-border-l1, rgba(128,128,128,.28))',
+      line2: 'var(--dsw-alias-border-l2, rgba(128,128,128,.18))',
+      card: 'var(--dsw-alias-bg-layer-2, rgba(128,128,128,.10))',
+      panel: 'var(--dsw-alias-bg-layer-1, rgba(128,128,128,.06))',
+      ok: 'var(--dsw-alias-state-success-primary, #2ec866)',
+      warn: 'var(--dsw-alias-state-warn-primary, #f0931b)',
+      err: 'var(--dsw-alias-state-error-primary, #ff5c5c)',
+      primary: 'var(--dsw-alias-brand-primary, #4176e6)',
+      solid: 'var(--dsw-alias-button-primary-fill, #f9fafb)',
+      solidFg: 'var(--dsw-alias-label-primary-foreground, #0f1115)',
+      thumb: '#fff',
+      mono: 'ui-monospace, SFMono-Regular, Consolas, monospace',
+    }
+
+    const LAYERS = [
+      { id: 'global', label: '全局' },
+      { id: 'project', label: '本项目' },
+      { id: 'session', label: '本对话' },
+    ]
+
+    // ---------------- HTTP ----------------
+    async function readJson(res) {
+      const text = await res.text()
+      const trimmed = text.trimStart().toLowerCase()
+      if (trimmed.startsWith('<!doctype') || trimmed.startsWith('<html')) {
+        throw new Error('SkillHub 宿主接口不可用：请确认 @aa2246740/dsh-skillhub 已启用，并重启 dsh web')
+      }
+      let data = null
+      if (text) {
+        try {
+          data = JSON.parse(text)
+        } catch {
+          throw new Error(`SkillHub 返回了非 JSON 响应（HTTP ${res.status}）`)
+        }
+      }
+      if (!res.ok) throw new Error((data && data.error) || `HTTP ${res.status}`)
+      return data
+    }
+
+    async function getJson(path) {
+      return readJson(await fetch(`${BASE}${path}`, { credentials: 'same-origin' }))
+    }
+
+    async function postJson(path, body) {
+      return readJson(
+        await fetch(`${BASE}${path}`, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        })
+      )
+    }
+
+    function normalizeSkillCatalog(data) {
+      if (data && Array.isArray(data.tree)) return data
+      if (data && data.catalog && Array.isArray(data.catalog.tree)) return data.catalog
+      throw new Error('SkillHub 返回了异常的技能目录')
+    }
+
+    function normalizeMcpCatalog(data) {
+      if (data && Array.isArray(data.servers)) return data
+      if (data && data.catalog && Array.isArray(data.catalog.servers)) return data.catalog
+      throw new Error('SkillHub 返回了异常的 MCP 目录')
+    }
+
+    function notifyChanged(layer) {
+      try {
+        window.dispatchEvent(new CustomEvent('dsh-skillhub:changed', { detail: layer }))
+      } catch {}
+    }
+
+    // 宿主已经并入本包，原来由 skillhub 客户端负责的 / 技能补全刷新也搬到这里。
+    const SKILL_CLIENT = '@deepseek-ai/dsh-client-ui-skill'
+    let slashRefresher = null
+
+    function createSlashRefresh(loader) {
+      let disposed = false
+      let dirty = false
+      let running
+      const refresh = () => {
+        if (disposed) return Promise.reject(new Error('Skill autocomplete refresher is disposed'))
+        dirty = true
+        if (running) return running
+        running = Promise.resolve()
+          .then(async () => {
+            while (dirty && !disposed) {
+              dirty = false
+              const targets = [...loader.entries()].filter((entry) => entry.options.name === SKILL_CLIENT)
+              if (targets.length !== 1 || targets[0].disabled || !targets[0].fiber) {
+                throw new Error('The official skill autocomplete plugin is not active')
+              }
+              const entry = targets[0]
+              const fiber = entry.fiber
+              await fiber.await()
+              if (disposed) return
+              if (![...loader.entries()].includes(entry) || entry.fiber !== fiber || entry.disabled) {
+                dirty = true
+                continue
+              }
+              if (fiber.state !== 2) throw new Error('The official skill autocomplete plugin is not active')
+              await fiber.restart()
+            }
+          })
+          .finally(() => {
+            running = undefined
+          })
+        return running
+      }
+      return {
+        refresh,
+        dispose() {
+          disposed = true
+          dirty = false
+        },
+      }
+    }
+
+    function refreshAutocomplete() {
+      if (slashRefresher) {
+        slashRefresher.refresh().catch(() => {})
+        return
+      }
+      // 兜底：如果还有旧 skillhub 客户端在监听，也通知它一次。
+      try {
+        const pending = []
+        window.dispatchEvent(
+          new CustomEvent('dsh-skillhub:refresh-autocomplete', {
+            detail: { waitUntil: (p) => pending.push(p) },
+          })
+        )
+        if (pending.length) Promise.all(pending).catch(() => {})
+      } catch {}
+    }
+
+    // ---------------- 目录工具 ----------------
+    function collectSkills(nodes) {
+      const out = []
+      const walk = (list) => {
+        for (const node of list || []) {
+          if (!node || node.kind === 'broken') continue
+          if (node.kind === 'root-skill') {
+            out.push(node)
+            continue
+          }
+          if (node.skill) out.push(node.skill)
+          walk(node.children)
+        }
+      }
+      walk(nodes)
+      return out
+    }
+
+    function countSkills(nodes) {
+      return collectSkills(nodes).length
+    }
+
+    // 删除 TavernWeave / 酒馆相关技能后，只保留两个分类：
+    // 写作（humanizer / rewrite-natural-prose）与系统提示词（其余）。
+    const CATEGORY_RULES = [
+      { id: 'writing', label: '写作', test: (s) => /humanizer|prose|rewrite|natural|润色|去\s*AI|文风/i.test(`${s.name} ${s.description || ''}`) },
+      { id: 'system', label: '系统提示词', test: () => true },
+    ]
+
+    function categoryOf(skill) {
+      for (const rule of CATEGORY_RULES) {
+        if (rule.test(skill)) return rule
+      }
+      return { id: 'system', label: '系统提示词' }
+    }
+
+    function groupByCategory(skills) {
+      const map = new Map()
+      for (const skill of skills) {
+        const category = categoryOf(skill)
+        if (!map.has(category.id)) map.set(category.id, { category, skills: [] })
+        map.get(category.id).skills.push(skill)
+      }
+      const order = CATEGORY_RULES.map((r) => r.id).concat('other')
+      return Array.from(map.values())
+        .sort((a, b) => order.indexOf(a.category.id) - order.indexOf(b.category.id))
+        .map((group) => ({
+          category: group.category,
+          skills: group.skills.slice().sort((a, b) => String(a.name).localeCompare(String(b.name))),
+        }))
+    }
+
+    function gateOfSkills(nodes) {
+      const skills = collectSkills(nodes)
+      const on = skills.filter((s) => s.gate === 'on').length
+      if (on === 0) return 'off'
+      return on === skills.length ? 'on' : 'mixed'
+    }
+
+    function gateOfGates(gates) {
+      const list = (gates || []).filter(Boolean)
+      if (list.length === 0) return 'off'
+      const on = list.filter((g) => g === 'on').length
+      if (on === 0) return 'off'
+      return on === list.length ? 'on' : 'mixed'
+    }
+
+    function matchesSkill(skill, q) {
+      if (!q) return true
+      return (
+        String(skill.name || '').toLowerCase().indexOf(q) >= 0 ||
+        String(skill.description || '').toLowerCase().indexOf(q) >= 0
+      )
+    }
+
+    function filterTree(nodes, q) {
+      if (!q) return nodes
+      const out = []
+      for (const node of nodes || []) {
+        if (!node) continue
+        if (node.kind === 'broken') {
+          if (String(node.name || '').toLowerCase().indexOf(q) >= 0) out.push(node)
+          continue
+        }
+        if (node.kind === 'root-skill') {
+          if (matchesSkill(node, q)) out.push(node)
+          continue
+        }
+        const children = filterTree(node.children, q)
+        const own = node.skill && matchesSkill(node.skill, q)
+        if (own || children.length) {
+          out.push(Object.assign({}, node, { children }))
+        }
+      }
+      return out
+    }
+
+    function soleSkill(node) {
+      if (!node || node.kind === 'broken' || node.kind === 'root-skill') return null
+      return node.skill && collectSkills(node.children).length === 0 ? node.skill : null
+    }
+
+    function nodeSkillIds(node) {
+      return collectSkills([node]).map((s) => s.id)
+    }
+
+    function serverPrefix(name) {
+      const m = /^([^-_]+)/.exec(String(name || ''))
+      return m ? m[1] : String(name || '')
+    }
+
+    function groupServers(servers) {
+      const map = new Map()
+      for (const server of servers || []) {
+        const key = serverPrefix(server.name) || '其他'
+        if (!map.has(key)) map.set(key, [])
+        map.get(key).push(server)
+      }
+      return Array.from(map.entries())
+        .sort((a, b) => a[0].localeCompare(b[0]))
+        .map(([prefix, items]) => ({ prefix, servers: items }))
+    }
+
+    // ---------------- 组合（本地） ----------------
+    function loadCollections() {
+      try {
+        const raw = localStorage.getItem(COLLECTION_KEY)
+        if (!raw) return { skills: [], mcp: [] }
+        const parsed = JSON.parse(raw)
+        return {
+          skills: Array.isArray(parsed.skills) ? parsed.skills : [],
+          mcp: Array.isArray(parsed.mcp) ? parsed.mcp : [],
+        }
+      } catch {
+        return { skills: [], mcp: [] }
+      }
+    }
+
+    function saveCollections(next) {
+      try {
+        localStorage.setItem(COLLECTION_KEY, JSON.stringify(next))
+      } catch {}
+    }
+
+    // ---------------- 当前会话 ----------------
+    const NO_SESSION = { sessionId: '', folder: '' }
+    // 输入框胶囊拿到的当前会话；打开「拓展」时 composer 会卸载，这里留一个最近值兜底。
+    const SESSION_HINT = { sessionId: '', folder: '' }
+
+    function readSession(ctx) {
+      let sessions
+      try {
+        sessions = ctx && ctx.get ? ctx.get('sessions') : null
+      } catch {
+        return NO_SESSION
+      }
+      if (!sessions || !sessions.list || typeof sessions.retainInfo !== 'function') return NO_SESSION
+      let snap
+      try {
+        snap = sessions.list.getSnapshot()
+      } catch {
+        return NO_SESSION
+      }
+      if (!snap || !Array.isArray(snap.ids)) return NO_SESSION
+
+      let best = null
+      for (const id of snap.ids) {
+        let info
+        try {
+          const source = sessions.retainInfo(id)
+          info = source && source.getSnapshot ? source.getSnapshot() : null
+        } catch {
+          info = null
+        }
+        if (!info || !info.referenceCount) continue
+        const sources = info.retainedBy || {}
+        const keys = Object.keys(sources)
+        const named = keys.some((k) => /conversation|chat|main/i.test(k))
+        const score = (named ? 10 : 0) + (sources.conversation ? 5 : 0) + info.referenceCount
+        if (!best || score > best.score) best = { id, score }
+      }
+      if (!best) return SESSION_HINT.sessionId ? Object.assign({}, SESSION_HINT) : NO_SESSION
+      const row = snap.byId && snap.byId[best.id]
+      return { sessionId: best.id, folder: (row && row.cwd) || '' }
+    }
+
+    function useSessionContext(ctx) {
+      const [state, setState] = useState(NO_SESSION)
+      useEffect(() => {
+        let alive = true
+        const read = () => {
+          const next = readSession(ctx)
+          if (!alive) return
+          setState((prev) => (prev.sessionId === next.sessionId && prev.folder === next.folder ? prev : next))
+        }
+        read()
+        const t = setInterval(read, 2500)
+        return () => {
+          alive = false
+          clearInterval(t)
+        }
+      }, [ctx])
+      return state
+    }
+
+    // ---------------- 基础控件 ----------------
+    function Dot({ color }) {
+      return h('span', {
+        style: {
+          display: 'inline-block',
+          width: 7,
+          height: 7,
+          borderRadius: 999,
+          background: color,
+          boxShadow: `0 0 6px ${color}`,
+          flex: 'none',
+        },
+      })
+    }
+
+    function Pill({ children, tone }) {
+      const color = tone === 'ok' ? C.ok : tone === 'warn' ? C.warn : tone === 'err' ? C.err : C.text2
+      return h(
+        'span',
+        {
+          style: {
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 5,
+            fontSize: 11,
+            lineHeight: '16px',
+            padding: '1px 8px',
+            borderRadius: 999,
+            color,
+            border: `1px solid ${color}44`,
+            background: `${color}14`,
+            whiteSpace: 'nowrap',
+            flex: 'none',
+          },
+        },
+        h(Dot, { color }),
+        children
+      )
+    }
+
+    function Switch({ state, disabled, busy, onChange, label }) {
+      const mixed = state === 'mixed'
+      const on = state === 'on'
+      return h(
+        'button',
+        {
+          type: 'button',
+          role: 'switch',
+          'aria-checked': mixed ? 'mixed' : on,
+          'aria-label': label,
+          title: label,
+          disabled: disabled || busy,
+          onClick: (e) => {
+            e.stopPropagation()
+            if (!disabled && !busy && onChange) onChange(!on)
+          },
+          style: {
+            width: 34,
+            height: 19,
+            flex: 'none',
+            border: 'none',
+            padding: 0,
+            borderRadius: 999,
+            position: 'relative',
+            background: on
+              ? C.solid
+              : mixed
+                ? `color-mix(in srgb, ${C.solid} 45%, rgba(128,128,128,.45))`
+                : 'rgba(128,128,128,.38)',
+            cursor: disabled ? 'not-allowed' : 'pointer',
+            opacity: disabled ? 0.45 : busy ? 0.6 : 1,
+            transition: 'background .15s, opacity .15s',
+          },
+        },
+        h('span', {
+          style: {
+            position: 'absolute',
+            top: 2.5,
+            left: on ? 17.5 : mixed ? 9 : 2.5,
+            width: 14,
+            height: 14,
+            borderRadius: 999,
+            background: on || mixed ? C.solidFg : C.thumb,
+            boxShadow: '0 1px 2px rgba(0,0,0,.35)',
+            transition: 'left .15s',
+          },
+        })
+      )
+    }
+
+    function Btn({ children, onClick, disabled, primary, small }) {
+      const [hover, setHover] = useState(false)
+      return h(
+        'button',
+        {
+          type: 'button',
+          disabled,
+          onClick,
+          onMouseEnter: () => setHover(true),
+          onMouseLeave: () => setHover(false),
+          style: {
+            height: small ? 26 : 30,
+            padding: small ? '0 9px' : '0 12px',
+            fontSize: small ? 12 : 12.5,
+            borderRadius: 7,
+            cursor: disabled ? 'not-allowed' : 'pointer',
+            opacity: disabled ? 0.45 : 1,
+            color: primary ? C.solidFg : C.text,
+            background: primary ? (hover ? `color-mix(in srgb, ${C.solid} 86%, transparent)` : C.solid) : hover ? C.panel : 'transparent',
+            border: primary ? '1px solid transparent' : `1px solid ${C.line}`,
+            transition: 'background .12s',
+            fontWeight: primary ? 500 : 400,
+            whiteSpace: 'nowrap',
+          },
+        },
+        children
+      )
+    }
+
+    function Segmented({ value, options, onChange, disabled }) {
+      return h(
+        'div',
+        {
+          style: {
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 2,
+            padding: 2,
+            borderRadius: 10,
+            background: C.panel,
+            border: `1px solid ${C.line2}`,
+          },
+        },
+        options.map((opt) =>
+          h(
+            'button',
+            {
+              key: opt.id,
+              type: 'button',
+              disabled: disabled || opt.disabled,
+              title: opt.title,
+              'aria-pressed': value === opt.id,
+              onClick: () => !opt.disabled && onChange(opt.id),
+              style: {
+                height: 24,
+                padding: '0 10px',
+                border: 'none',
+                borderRadius: 7,
+                cursor: opt.disabled ? 'not-allowed' : 'pointer',
+                opacity: opt.disabled ? 0.4 : 1,
+                background: value === opt.id ? C.card : 'transparent',
+                color: value === opt.id ? C.text : C.text2,
+                fontSize: 12,
+                fontWeight: value === opt.id ? 500 : 400,
+              },
+            },
+            opt.label
+          )
+        )
+      )
+    }
+
+    function Tab({ active, onClick, children }) {
+      return h(
+        'button',
+        {
+          type: 'button',
+          role: 'tab',
+          'aria-selected': active,
+          onClick,
+          style: {
+            height: 30,
+            padding: '0 12px',
+            border: `1px solid ${active ? C.primary : C.line2}`,
+            borderRadius: 999,
+            background: active ? `color-mix(in srgb, ${C.primary} 16%, transparent)` : 'transparent',
+            color: active ? C.primary : C.text2,
+            fontSize: 12.5,
+            fontWeight: 500,
+            cursor: 'pointer',
+            whiteSpace: 'nowrap',
+          },
+        },
+        children
+      )
+    }
+
+    function Empty({ title, desc }) {
+      return h(
+        'div',
+        {
+          style: {
+            border: `1px dashed ${C.line}`,
+            borderRadius: 10,
+            padding: '24px 16px',
+            textAlign: 'center',
+            color: C.text2,
+            background: C.panel,
+          },
+        },
+        h('div', { style: { fontSize: 13, fontWeight: 600, color: C.text, marginBottom: 4 } }, title),
+        h('div', { style: { fontSize: 11.5, lineHeight: 1.7 } }, desc)
+      )
+    }
+
+    function Skeleton() {
+      return h(
+        'div',
+        { style: { display: 'flex', flexDirection: 'column', gap: 6, padding: '4px 0' } },
+        [0, 1, 2].map((i) =>
+          h('div', { key: i, style: { height: 34, borderRadius: 8, background: C.panel, border: `1px solid ${C.line2}` } })
+        )
+      )
+    }
+
+    function IconSkill(props) {
+      const size = (props && props.size) || 18
+      return h(
+        'svg',
+        { width: size, height: size, viewBox: '0 0 20 20', fill: 'none', 'aria-hidden': 'true' },
+        h('path', { d: 'M10 3l2.3 2.3L10 7.6 7.7 5.3 10 3z', stroke: 'currentColor', strokeWidth: 1.3, strokeLinejoin: 'round' }),
+        h('path', { d: 'M5.3 7.7L7.6 10l-2.3 2.3L3 10l2.3-2.3z', stroke: 'currentColor', strokeWidth: 1.3, strokeLinejoin: 'round', opacity: 0.75 }),
+        h('path', { d: 'M14.7 7.7L17 10l-2.3 2.3L12.4 10l2.3-2.3z', stroke: 'currentColor', strokeWidth: 1.3, strokeLinejoin: 'round', opacity: 0.75 }),
+        h('path', { d: 'M10 12.4l2.3 2.3L10 17l-2.3-2.3L10 12.4z', stroke: 'currentColor', strokeWidth: 1.3, strokeLinejoin: 'round', opacity: 0.55 })
+      )
+    }
+
+    function IconChevron({ open }) {
+      return h(
+        'span',
+        {
+          style: {
+            display: 'inline-flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            width: 18,
+            height: 18,
+            color: C.text2,
+            transform: open ? 'rotate(90deg)' : 'none',
+            transition: 'transform .15s',
+            flex: 'none',
+          },
+        },
+        h(
+          'svg',
+          { width: 11, height: 11, viewBox: '0 0 10 10', fill: 'none', 'aria-hidden': 'true' },
+          h('path', { d: 'M3.5 1.5L7 5l-3.5 3.5', stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round', strokeLinejoin: 'round' })
+        )
+      )
+    }
+
+    function IconChevronDown({ size = 16 }) {
+      return h(
+        'svg',
+        { width: size, height: size, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': 'true' },
+        h('path', { d: 'M4 6.5L8 10.5l4-4', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round' })
+      )
+    }
+
+    function IconSearch({ size = 14 }) {
+      return h(
+        'svg',
+        { width: size, height: size, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': 'true' },
+        h('circle', { cx: 7, cy: 7, r: 4.6, stroke: 'currentColor', strokeWidth: 1.4 }),
+        h('path', { d: 'M10.6 10.6L14 14', stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round' })
+      )
+    }
+
+    // ---------------- 卡片状态 ----------------
+    function Badge() {
+      const [counts, setCounts] = useState(null)
+      const [failed, setFailed] = useState(false)
+      useEffect(() => {
+        let alive = true
+        const run = async () => {
+          try {
+            const [skills, mcp] = await Promise.all([
+              getJson('/catalog?layer=global'),
+              getJson('/mcp/catalog?layer=global'),
+            ])
+            if (!alive) return
+            setCounts({ skills: countSkills(skills.tree), mcp: (mcp.servers || []).length })
+            setFailed(false)
+          } catch {
+            if (alive) setFailed(true)
+          }
+        }
+        run()
+        const t = setInterval(run, 30000)
+        return () => {
+          alive = false
+          clearInterval(t)
+        }
+      }, [])
+      if (failed) return h(Pill, { tone: 'warn' }, '未启用')
+      if (!counts) return h(Pill, { tone: '' }, '读取中…')
+      return h(Pill, { tone: 'ok' }, `${counts.skills} 技能 · ${counts.mcp} 连接`)
+    }
+
+    // ---------------- 二级页 ----------------
+    function SkillHubPage(props) {
+      const ctx = props && props.ctx
+      const session = useSessionContext(ctx)
+      const folder = session.folder || ''
+      const sessionId = session.sessionId || ''
+
+      const [tab, setTab] = useState('skills')
+      const [layer, setLayer] = useState('global')
+      const [query, setQuery] = useState('')
+      const [skills, setSkills] = useState(null)
+      const [mcp, setMcp] = useState(null)
+      const [loading, setLoading] = useState(true)
+      const [error, setError] = useState(null)
+      const [busy, setBusy] = useState(false)
+      const [notice, setNotice] = useState(null)
+      const [expanded, setExpanded] = useState({})
+      const [collections, setCollections] = useState(loadCollections)
+      const [composer, setComposer] = useState(null)
+      const generation = useRef(0)
+
+      const layerReady =
+        layer === 'global' || (layer === 'project' && folder !== '') || (layer === 'session' && sessionId !== '')
+
+      const scope = useMemo(
+        () => Object.assign({}, sessionId ? { sessionId } : {}, folder ? { folder } : {}),
+        [sessionId, folder]
+      )
+
+      const load = useCallback(async () => {
+        const current = ++generation.current
+        setLoading(true)
+        setError(null)
+        try {
+          const params = new URLSearchParams()
+          params.set('layer', layer)
+          if (folder !== '') params.set('folder', folder)
+          if (sessionId !== '') params.set('sessionId', sessionId)
+          const qs = params.toString()
+          const [skillData, mcpData] = await Promise.all([
+            getJson(`/catalog?${qs}`),
+            getJson(`/mcp/catalog?${qs}`),
+          ])
+          if (current !== generation.current) return
+          setSkills(normalizeSkillCatalog(skillData))
+          setMcp(normalizeMcpCatalog(mcpData))
+        } catch (e) {
+          if (current !== generation.current) return
+          setError(e.message || String(e))
+        } finally {
+          if (current === generation.current) setLoading(false)
+        }
+      }, [layer, folder, sessionId])
+
+      useEffect(() => {
+        load()
+      }, [load])
+
+      useEffect(() => {
+        if (layer !== 'global' && !layerReady) setLayer('global')
+      }, [layer, layerReady])
+
+      useEffect(() => {
+        if (!notice) return undefined
+        const t = setTimeout(() => setNotice(null), 2600)
+        return () => clearTimeout(t)
+      }, [notice])
+
+      const persistCollections = useCallback((next) => {
+        setCollections(next)
+        saveCollections(next)
+      }, [])
+
+      const toggleSkills = useCallback(
+        async (ids, on) => {
+          if (busy || !layerReady || !ids || ids.length === 0) return
+          setBusy(true)
+          setError(null)
+          try {
+            const data = await postJson('/toggle', Object.assign({ layer, kind: 'ids', ids, on }, scope))
+            setSkills(normalizeSkillCatalog(data))
+            setNotice(on ? '已开启所选技能' : '已关闭所选技能')
+            notifyChanged(layer)
+            refreshAutocomplete()
+          } catch (e) {
+            setError(e.message || String(e))
+          } finally {
+            setBusy(false)
+          }
+        },
+        [busy, layer, layerReady, scope]
+      )
+
+      const toggleAllSkills = useCallback(
+        async (on) => {
+          if (busy || !layerReady) return
+          setBusy(true)
+          setError(null)
+          try {
+            const data = await postJson('/toggle', Object.assign({ layer, kind: 'all', on }, scope))
+            setSkills(normalizeSkillCatalog(data))
+            setNotice(on ? '已开启全部技能' : '已关闭全部技能')
+            notifyChanged(layer)
+            refreshAutocomplete()
+          } catch (e) {
+            setError(e.message || String(e))
+          } finally {
+            setBusy(false)
+          }
+        },
+        [busy, layer, layerReady, scope]
+      )
+
+      const toggleMcp = useCallback(
+        async (servers, on) => {
+          if (busy || !layerReady || !servers || servers.length === 0) return
+          setBusy(true)
+          setError(null)
+          try {
+            let latest = null
+            for (const server of servers) {
+              latest = await postJson('/mcp/toggle', Object.assign({ layer, server, on }, scope))
+            }
+            if (latest) setMcp(normalizeMcpCatalog(latest))
+            setNotice(on ? '已开启所选连接器' : '已关闭所选连接器')
+            notifyChanged(layer)
+          } catch (e) {
+            setError(e.message || String(e))
+          } finally {
+            setBusy(false)
+          }
+        },
+        [busy, layer, layerReady, scope]
+      )
+
+      const toggleAllMcp = useCallback(
+        async (on) => {
+          const servers = (mcp && mcp.servers) || []
+          const names = servers
+            .filter((s) => (on ? s.supported : s.supported || s.gate === 'off'))
+            .map((s) => s.name)
+          await toggleMcp(names, on)
+        },
+        [mcp, toggleMcp]
+      )
+
+      const allSkills = useMemo(() => (skills ? collectSkills(skills.tree) : []), [skills])
+      const skillGateById = useMemo(() => {
+        const map = new Map()
+        for (const skill of allSkills) map.set(skill.id, skill.gate)
+        return map
+      }, [allSkills])
+      const mcpGateByName = useMemo(() => {
+        const map = new Map()
+        for (const server of (mcp && mcp.servers) || []) map.set(server.name, server.gate)
+        return map
+      }, [mcp])
+
+      const q = query.trim().toLowerCase()
+
+      const skillsTree = useMemo(() => (skills ? (q ? filterTree(skills.tree, q) : skills.tree) : []), [skills, q])
+      const mcpServers = useMemo(
+        () => ((mcp && mcp.servers) || []).filter((s) => !q || String(s.name).toLowerCase().indexOf(q) >= 0),
+        [mcp, q]
+      )
+      const mcpGroups = useMemo(() => groupServers(mcpServers), [mcpServers])
+
+      const toggleNodeOpen = useCallback((key) => {
+        setExpanded((current) => Object.assign({}, current, { [key]: !(current[key] ?? true) }))
+      }, [])
+
+      const renderSkillLeaf = (skill, depth, label) =>
+        h(
+          'div',
+          {
+            key: `skill:${skill.id}`,
+            style: {
+              display: 'grid',
+              gridTemplateColumns: 'minmax(0,1fr) auto',
+              alignItems: 'center',
+              gap: 8,
+              minHeight: 30,
+              padding: `3px 6px 3px ${10 + depth * 16}px`,
+              borderRadius: 7,
+            },
+          },
+          h(
+            'div',
+            { style: { minWidth: 0, display: 'flex', alignItems: 'center', gap: 6 } },
+            h('span', { style: { width: 5, height: 5, borderRadius: 999, background: C.text2, opacity: 0.6, flex: 'none' } }),
+            h(
+              'span',
+              {
+                title: skill.path,
+                style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 12.5, color: C.text },
+              },
+              label || skill.name
+            ),
+            skill.collision ? h(Pill, { tone: 'warn' }, '冲突') : null
+          ),
+          h(Switch, {
+            state: skill.gate,
+            disabled: !layerReady || busy,
+            label: `${skill.name}：${skill.gate === 'on' ? '开启' : '关闭'}`,
+            onChange: (on) => toggleSkills([skill.id], on),
+          })
+        )
+
+      const renderSkillNode = (node, depth, key) => {
+        if (!node) return null
+        if (node.kind === 'broken') {
+          return h(
+            'div',
+            {
+              key: `broken:${node.path || key}`,
+              style: {
+                padding: `5px 6px 5px ${10 + depth * 16}px`,
+                fontSize: 12,
+                color: C.warn,
+                lineHeight: 1.6,
+              },
+            },
+            `${node.name || '未知技能'} · ${node.reason && node.reason.kind ? node.reason.kind : '无法读取'}`
+          )
+        }
+        if (node.kind === 'root-skill') return renderSkillLeaf(node, depth)
+        const leaf = soleSkill(node)
+        if (leaf) return renderSkillLeaf(leaf, depth, node.name)
+
+        const ids = nodeSkillIds(node)
+        const gate = gateOfSkills([node])
+        const openKey = node.path || key
+        const open = q !== '' || (expanded[openKey] ?? true)
+        const count = ids.length
+        const children = node.children || []
+
+        return h(
+          'div',
+          { key: `group:${openKey}` },
+          h(
+            'div',
+            {
+              style: {
+                display: 'grid',
+                gridTemplateColumns: '18px minmax(0,1fr) auto auto',
+                alignItems: 'center',
+                gap: 6,
+                minHeight: 32,
+                padding: `3px 6px 3px ${6 + depth * 16}px`,
+                borderRadius: 7,
+              },
+            },
+            h(
+              'button',
+              {
+                type: 'button',
+                onClick: () => toggleNodeOpen(openKey),
+                'aria-expanded': open,
+                'aria-label': open ? '收起' : '展开',
+                style: { border: 'none', background: 'transparent', padding: 0, cursor: 'pointer', display: 'inline-flex' },
+              },
+              h(IconChevron, { open })
+            ),
+            h(
+              'div',
+              { style: { minWidth: 0, display: 'flex', alignItems: 'center', gap: 7 } },
+              h(
+                'span',
+                {
+                  title: node.path,
+                  style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 12.5, fontWeight: 600, color: C.text },
+                },
+                node.name
+              ),
+              h(Pill, { tone: '' }, `${count} 项`)
+            ),
+            h(Switch, {
+              state: gate,
+              disabled: !layerReady || busy || ids.length === 0,
+              label: `${node.name}：${gate === 'on' ? '开启' : gate === 'mixed' ? '部分开启' : '关闭'}`,
+              onChange: (on) => toggleSkills(ids, on),
+            }),
+            h('span')
+          ),
+          open
+            ? h(
+                'div',
+                null,
+                (children.length ? children : node.children || []).map((child, i) =>
+                  renderSkillNode(child, depth + 1, `${openKey}/${i}`)
+                )
+              )
+            : null
+        )
+      }
+
+      const renderCategoryGroups = () => {
+        const visible = q ? allSkills.filter((skill) => matchesSkill(skill, q)) : allSkills
+        const groups = groupByCategory(visible)
+        if (groups.length === 0) {
+          return h(Empty, { title: '没有匹配的技能', desc: '换个关键词试试。' })
+        }
+        return h(
+          'div',
+          { style: { display: 'flex', flexDirection: 'column', gap: 4, marginTop: 4 } },
+          groups.map(({ category, skills: list }) => {
+            const ids = list.map((skill) => skill.id)
+            const gate = gateOfGates(list.map((skill) => skill.gate))
+            const openKey = `cat:${category.id}`
+            const open = q !== '' || (expanded[openKey] ?? true)
+            return h(
+              'section',
+              { key: openKey, style: { marginBottom: 4 } },
+              h(
+                'div',
+                {
+                  style: {
+                    display: 'grid',
+                    gridTemplateColumns: '18px minmax(0,1fr) auto',
+                    alignItems: 'center',
+                    gap: 6,
+                    minHeight: 32,
+                    padding: '3px 6px',
+                    borderRadius: 7,
+                    background: C.panel,
+                  },
+                },
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    onClick: () => toggleNodeOpen(openKey),
+                    'aria-expanded': open,
+                    'aria-label': open ? '收起' : '展开',
+                    style: { border: 'none', background: 'transparent', padding: 0, cursor: 'pointer', display: 'inline-flex' },
+                  },
+                  h(IconChevron, { open })
+                ),
+                h(
+                  'div',
+                  { style: { minWidth: 0, display: 'flex', alignItems: 'center', gap: 7 } },
+                  h('span', { style: { fontSize: 12.5, fontWeight: 600, color: C.text } }, category.label),
+                  h(Pill, { tone: '' }, `${ids.length} 项`)
+                ),
+                h(Switch, {
+                  state: gate,
+                  disabled: !layerReady || busy || ids.length === 0,
+                  label: `${category.label}：批量开关`,
+                  onChange: (on) => toggleSkills(ids, on),
+                })
+              ),
+              open
+                ? h(
+                    'div',
+                    { style: { marginTop: 2 } },
+                    list.map((skill) => renderSkillLeaf(skill, 1))
+                  )
+                : null
+            )
+          })
+        )
+      }
+
+      const renderDirectoryGroups = () => {
+        if (skillsTree.length === 0) {
+          return h(Empty, { title: '没有匹配的技能', desc: '换个关键词。' })
+        }
+        return h(
+          'div',
+          { style: { display: 'flex', flexDirection: 'column', gap: 2, marginTop: 4 } },
+          skillsTree.map((home) => {
+            const ids = collectSkills(home.children).map((s) => s.id)
+            if (!ids.length) return null
+            const openKey = `home:${home.home}`
+            const open = q !== '' || (expanded[openKey] ?? true)
+            const gate = gateOfSkills(home.children)
+            const label = home.home === 'agent' ? 'Agent 目录' : 'DSH 目录'
+            return h(
+              'section',
+              { key: openKey, style: { marginBottom: 6 } },
+              h(
+                'div',
+                {
+                  style: {
+                    display: 'grid',
+                    gridTemplateColumns: '18px minmax(0,1fr) auto',
+                    alignItems: 'center',
+                    gap: 6,
+                    minHeight: 32,
+                    padding: '3px 6px',
+                    borderRadius: 7,
+                    background: C.panel,
+                  },
+                },
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    onClick: () => toggleNodeOpen(openKey),
+                    'aria-expanded': open,
+                    'aria-label': open ? '收起' : '展开',
+                    style: { border: 'none', background: 'transparent', padding: 0, cursor: 'pointer', display: 'inline-flex' },
+                  },
+                  h(IconChevron, { open })
+                ),
+                h(
+                  'div',
+                  { style: { minWidth: 0, display: 'flex', alignItems: 'center', gap: 7 } },
+                  h('span', { title: home.path, style: { fontSize: 12.5, fontWeight: 600, color: C.text } }, label),
+                  h(Pill, { tone: '' }, `${ids.length} 项`)
+                ),
+                h(Switch, {
+                  state: gate,
+                  disabled: !layerReady || busy || ids.length === 0,
+                  label: `${label}：批量开关`,
+                  onChange: (on) => toggleSkills(ids, on),
+                })
+              ),
+              open
+                ? h(
+                    'div',
+                    { style: { marginTop: 2 } },
+                    home.children.map((node, i) => renderSkillNode(node, 1, `${openKey}/${i}`))
+                  )
+                : null
+            )
+          })
+        )
+      }
+
+      const renderCollectionRow = (kind, collection) => {
+        if (!collection) return null
+        const members = Array.isArray(collection.members) ? collection.members : []
+        const gate =
+          kind === 'skills'
+            ? gateOfGates(members.map((id) => skillGateById.get(id)))
+            : gateOfGates(members.map((name) => mcpGateByName.get(name)))
+        const present =
+          kind === 'skills' ? members.filter((id) => skillGateById.has(id)) : members.filter((name) => mcpGateByName.has(name))
+        const missing = members.length - present.length
+        return h(
+          'div',
+          {
+            key: `collection:${collection.id}`,
+            style: {
+              display: 'grid',
+              gridTemplateColumns: 'minmax(0,1fr) auto auto',
+              alignItems: 'center',
+              gap: 8,
+              minHeight: 32,
+              padding: '4px 7px',
+              border: `1px solid ${C.line2}`,
+              borderRadius: 8,
+              background: C.panel,
+              marginBottom: 5,
+            },
+          },
+          h(
+            'div',
+            { style: { minWidth: 0, display: 'flex', alignItems: 'center', gap: 7 } },
+            h('span', { style: { fontSize: 12.5, fontWeight: 600, color: C.text, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, collection.name || '未命名组合'),
+            h(Pill, { tone: '' }, `${members.length} 项`),
+            missing > 0 ? h(Pill, { tone: 'warn' }, `缺失 ${missing}`) : null
+          ),
+          h(
+            'div',
+            { style: { display: 'flex', gap: 3 } },
+            h(Btn, {
+              small: true,
+              onClick: () =>
+                setComposer({
+                  kind,
+                  editId: collection.id,
+                  name: collection.name || '',
+                  members: members.slice(),
+                }),
+            }, '编辑'),
+            h(Btn, {
+              small: true,
+              onClick: () => {
+                if (!window.confirm(`删除组合「${collection.name || '未命名组合'}」？`)) return
+                const next = Object.assign({}, collections, {
+                  [kind]: (collections[kind] || []).filter((c) => c.id !== collection.id),
+                })
+                persistCollections(next)
+              },
+            }, '删除')
+          ),
+          h(Switch, {
+            state: gate,
+            disabled: !layerReady || busy || present.length === 0,
+            label: `${collection.name || '组合'}：批量开关`,
+            onChange: (on) =>
+              kind === 'skills' ? toggleSkills(present, on) : toggleMcp(present, on),
+          })
+        )
+      }
+
+      const renderComposer = (kind) => {
+        if (!composer || composer.kind !== kind) return null
+        const pool =
+          kind === 'skills'
+            ? allSkills.map((s) => ({ id: s.id, label: s.name, home: s.home }))
+            : ((mcp && mcp.servers) || []).map((s) => ({ id: s.name, label: s.name, home: s.tools }))
+        return h(
+          'div',
+          {
+            style: {
+              border: `1px solid ${C.line}`,
+              borderRadius: 9,
+              background: C.card,
+              padding: '10px 11px',
+              marginBottom: 8,
+            },
+          },
+          h('div', { style: { fontSize: 12.5, fontWeight: 600, marginBottom: 8 } }, composer.editId ? '编辑组合' : '新建组合'),
+          h('input', {
+            value: composer.name,
+            onChange: (e) => setComposer(Object.assign({}, composer, { name: e.target.value })),
+            placeholder: '组合名称，例如：浏览器工具',
+            style: {
+              width: '100%',
+              boxSizing: 'border-box',
+              height: 30,
+              padding: '0 9px',
+              marginBottom: 8,
+              borderRadius: 7,
+              border: `1px solid ${C.line}`,
+              background: C.panel,
+              color: C.text,
+              outline: 'none',
+              fontSize: 12.5,
+              fontFamily: 'inherit',
+            },
+          }),
+          h(
+            'div',
+            { style: { maxHeight: 220, overflow: 'auto', border: `1px solid ${C.line2}`, borderRadius: 7, padding: '4px 6px', marginBottom: 8 } },
+            pool.length === 0
+              ? h('div', { style: { fontSize: 12, color: C.text2, padding: 6 } }, '暂无可选项')
+              : pool.map((item) =>
+                  h(
+                    'label',
+                    {
+                      key: item.id,
+                      style: { display: 'flex', alignItems: 'center', gap: 7, padding: '4px 3px', fontSize: 12.5, cursor: 'pointer' },
+                    },
+                    h('input', {
+                      type: 'checkbox',
+                      checked: composer.members.indexOf(item.id) >= 0,
+                      onChange: (e) => {
+                        const members = e.target.checked
+                          ? composer.members.concat(composer.members.indexOf(item.id) >= 0 ? [] : [item.id])
+                          : composer.members.filter((x) => x !== item.id)
+                        setComposer(Object.assign({}, composer, { members }))
+                      },
+                    }),
+                    h('span', { style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, item.label),
+                    item.home ? h('span', { style: { marginLeft: 'auto', fontSize: 11, color: C.text2 } }, String(item.home)) : null
+                  )
+                )
+          ),
+          h(
+            'div',
+            { style: { display: 'flex', gap: 6, justifyContent: 'flex-end' } },
+            h(Btn, { small: true, onClick: () => setComposer(null) }, '取消'),
+            h(
+              Btn,
+              {
+                small: true,
+                primary: true,
+                onClick: () => {
+                  const name = composer.name.trim() || `组合 ${(collections[kind] || []).length + 1}`
+                  const next = Object.assign({}, collections)
+                  const list = (collections[kind] || []).slice()
+                  if (composer.editId) {
+                    const at = list.findIndex((c) => c.id === composer.editId)
+                    if (at >= 0) list[at] = Object.assign({}, list[at], { name, members: composer.members.slice() })
+                  } else {
+                    list.push({ id: `${kind}-${Date.now()}`, name, members: composer.members.slice() })
+                  }
+                  next[kind] = list
+                  persistCollections(next)
+                  setComposer(null)
+                },
+              },
+              '保存'
+            )
+          )
+        )
+      }
+
+      return h(
+        'div',
+        { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
+        h(
+          'div',
+          { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+          h(Tab, { active: tab === 'skills', onClick: () => setTab('skills') }, `技能 ${skills ? allSkills.length : '…'}`),
+          h(Tab, { active: tab === 'mcp', onClick: () => setTab('mcp') }, `MCP ${mcp && mcp.servers ? mcp.servers.length : '…'}`),
+          h('span', { style: { flex: 1 } }),
+          h(Segmented, {
+            value: layer,
+            onChange: setLayer,
+            options: LAYERS.map((item) => ({
+              id: item.id,
+              label: item.label,
+              disabled: item.id === 'project' ? folder === '' : item.id === 'session' ? sessionId === '' : false,
+              title:
+                item.id === 'project' && folder === ''
+                  ? '未检测到当前项目目录'
+                  : item.id === 'session' && sessionId === ''
+                    ? '未检测到当前打开的对话'
+                    : undefined,
+            })),
+          })
+        ),
+        h(
+          'div',
+          { style: { display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' } },
+          h(
+            'div',
+            {
+              style: {
+                display: 'flex',
+                alignItems: 'center',
+                gap: 7,
+                height: 30,
+                padding: '0 9px',
+                minWidth: 180,
+                flex: '1 1 200px',
+                maxWidth: 320,
+                borderRadius: 7,
+                border: `1px solid ${C.line}`,
+                background: C.panel,
+                color: C.text2,
+              },
+            },
+            h(IconSearch, { size: 14 }),
+            h('input', {
+              value: query,
+              onChange: (e) => setQuery(e.target.value),
+              placeholder: tab === 'skills' ? '搜索技能…' : '搜索连接器…',
+              'aria-label': tab === 'skills' ? '搜索技能' : '搜索连接器',
+              style: {
+                flex: 1,
+                minWidth: 0,
+                height: '100%',
+                border: 'none',
+                outline: 'none',
+                background: 'transparent',
+                color: C.text,
+                fontSize: 12.5,
+                fontFamily: 'inherit',
+              },
+            }),
+            query
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    onClick: () => setQuery(''),
+                    title: '清空',
+                    style: { border: 'none', background: 'transparent', color: C.text2, cursor: 'pointer', fontSize: 14, lineHeight: 1, padding: 0 },
+                  },
+                  '×'
+                )
+              : null
+          ),
+          h('span', { style: { flex: 1 } }),
+          h(Btn, {
+            small: true,
+            disabled: busy || !layerReady,
+            onClick: () => (tab === 'skills' ? toggleAllSkills(true) : toggleAllMcp(true)),
+          }, '全部开启'),
+          h(Btn, {
+            small: true,
+            disabled: busy || !layerReady,
+            onClick: () => (tab === 'skills' ? toggleAllSkills(false) : toggleAllMcp(false)),
+          }, '全部关闭'),
+          h(Btn, { small: true, disabled: busy, onClick: load }, loading ? '刷新中…' : '刷新')
+        ),
+        !sessionId
+          ? h(
+              'div',
+              { style: { fontSize: 11.5, color: C.text2, lineHeight: 1.7 } },
+              '当前没有检测到打开的对话；「本项目」「本对话」暂不可用。切回一个对话后再打开本页即可。'
+            )
+          : null,
+        error
+          ? h(
+              'div',
+              {
+                style: {
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  fontSize: 12,
+                  lineHeight: 1.6,
+                  color: C.err,
+                  border: `1px solid ${C.err}44`,
+                  background: `${C.err}14`,
+                  borderRadius: 8,
+                  padding: '7px 10px',
+                },
+              },
+              h('span', { style: { flex: 1 } }, error),
+              h(Btn, { small: true, onClick: load }, '重试')
+            )
+          : null,
+        notice
+          ? h(
+              'div',
+              {
+                style: {
+                  fontSize: 12,
+                  lineHeight: 1.6,
+                  color: C.ok,
+                  border: `1px solid ${C.ok}44`,
+                  background: `${C.ok}14`,
+                  borderRadius: 8,
+                  padding: '7px 10px',
+                },
+              },
+              notice
+            )
+          : null,
+        h(
+          'div',
+          { style: { fontSize: 11.5, color: C.text2, lineHeight: 1.7 } },
+          `当前作用范围：${layer === 'global' ? '全局' : layer === 'project' ? '本项目' : '本对话'}` +
+            (layer !== 'global' && folder ? `（${folder}）` : '') +
+            (busy ? ' · 正在保存…' : '')
+        ),
+        tab === 'skills'
+          ? h(
+              'div',
+              null,
+              h(
+                'div',
+                { style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 } },
+                h('span', { style: { fontSize: 12, fontWeight: 600, color: C.text2 } }, '组合'),
+                h('span', { style: { flex: 1 } }),
+                h(Btn, {
+                  small: true,
+                  onClick: () => setComposer({ kind: 'skills', editId: null, name: '', members: [] }),
+                }, '新建组合')
+              ),
+              (collections.skills || []).map((c) => renderCollectionRow('skills', c)),
+              renderComposer('skills'),
+              loading && !skills
+                ? h(Skeleton, null)
+                : error && !skills
+                  ? null
+                  : !skills || allSkills.length === 0
+                    ? h(Empty, { title: q ? '没有匹配的技能' : '还没有技能', desc: q ? '换个关键词。' : '把技能放进 ~/.agents/skills 或 ~/.dsh/skills 后会出现在这里。' })
+                    : renderCategoryGroups()
+            )
+          : h(
+              'div',
+              null,
+              h(
+                'div',
+                { style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 } },
+                h('span', { style: { fontSize: 12, fontWeight: 600, color: C.text2 } }, '组合'),
+                h('span', { style: { flex: 1 } }),
+                h(Btn, {
+                  small: true,
+                  onClick: () => setComposer({ kind: 'mcp', editId: null, name: '', members: [] }),
+                }, '新建组合')
+              ),
+              (collections.mcp || []).map((c) => renderCollectionRow('mcp', c)),
+              renderComposer('mcp'),
+              loading && !mcp
+                ? h(Skeleton, null)
+                : error && !mcp
+                  ? null
+                  : !mcp || mcpServers.length === 0
+                    ? h(Empty, { title: q ? '没有匹配的连接器' : '还没有 MCP 连接器', desc: q ? '换个关键词。' : '在 DSH 的 MCP 配置里添加服务后，这里会列出它们。' })
+                    : h(
+                      'div',
+                      { style: { display: 'flex', flexDirection: 'column', gap: 4, marginTop: 4 } },
+                      mcpGroups.map((group) => {
+                        const names = group.servers.map((s) => s.name)
+                        const gate = gateOfGates(group.servers.map((s) => s.gate))
+                        const openKey = `mcp:${group.prefix}`
+                        const open = q !== '' || (expanded[openKey] ?? true)
+                        return h(
+                          'section',
+                          { key: openKey },
+                          h(
+                            'div',
+                            {
+                              style: {
+                                display: 'grid',
+                                gridTemplateColumns: '18px minmax(0,1fr) auto',
+                                alignItems: 'center',
+                                gap: 6,
+                                minHeight: 32,
+                                padding: '3px 6px',
+                                borderRadius: 7,
+                                background: C.panel,
+                              },
+                            },
+                            h(
+                              'button',
+                              {
+                                type: 'button',
+                                onClick: () => toggleNodeOpen(openKey),
+                                'aria-expanded': open,
+                                'aria-label': open ? '收起' : '展开',
+                                style: { border: 'none', background: 'transparent', padding: 0, cursor: 'pointer', display: 'inline-flex' },
+                              },
+                              h(IconChevron, { open })
+                            ),
+                            h(
+                              'div',
+                              { style: { minWidth: 0, display: 'flex', alignItems: 'center', gap: 7 } },
+                              h('span', { style: { fontSize: 12.5, fontWeight: 600, color: C.text } }, group.prefix === '其他' ? '连接器' : group.prefix),
+                              h(Pill, { tone: '' }, `${names.length} 项`)
+                            ),
+                            h(Switch, {
+                              state: gate,
+                              disabled: !layerReady || busy,
+                              label: `${group.prefix}：批量开关`,
+                              onChange: (on) => toggleMcp(names, on),
+                            })
+                          ),
+                          open
+                            ? h(
+                                'div',
+                                { style: { marginTop: 2 } },
+                                group.servers.map((server) =>
+                                  h(
+                                    'div',
+                                    {
+                                      key: `mcp:${server.name}`,
+                                      style: {
+                                        display: 'grid',
+                                        gridTemplateColumns: 'minmax(0,1fr) auto',
+                                        alignItems: 'center',
+                                        gap: 8,
+                                        minHeight: 30,
+                                        padding: '3px 6px 3px 30px',
+                                        borderRadius: 7,
+                                      },
+                                    },
+                                    h(
+                                      'div',
+                                      { style: { minWidth: 0, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
+                                      h('span', { style: { fontSize: 12.5, color: C.text } }, server.name),
+                                      h(Pill, { tone: '' }, `${server.tools} tools`),
+                                      !server.supported ? h(Pill, { tone: 'warn' }, '不可动态隐藏') : null
+                                    ),
+                                    h(Switch, {
+                                      state: server.gate,
+                                      disabled: !layerReady || busy || (!server.supported && server.gate === 'on'),
+                                      label: `${server.name}：${server.gate === 'on' ? '开启' : '关闭'}`,
+                                      onChange: (on) => toggleMcp([server.name], on),
+                                    })
+                                  )
+                                )
+                              )
+                            : null
+                        )
+                      })
+                    )
+            ),
+        h(
+          'div',
+          { style: { fontSize: 11, color: C.text2, lineHeight: 1.8, marginTop: 2 } },
+          '「组合」只保存在本浏览器，不会修改磁盘上的技能文件；技能与 MCP 的开关结果仍写入 ~/.dsh/skillhub。'
+        )
+      )
+    }
+
+    // ---------------- 输入框「技能」胶囊：本对话即时开关 ----------------
+    function SessionSkillPanel({ sessionId, folder, onClose }) {
+      const [catalog, setCatalog] = useState(null)
+      const [error, setError] = useState(null)
+      const [loading, setLoading] = useState(true)
+      const [query, setQuery] = useState('')
+      const [busy, setBusy] = useState(false)
+      const generation = useRef(0)
+
+      const load = useCallback(async () => {
+        const current = ++generation.current
+        setLoading(true)
+        setError(null)
+        try {
+          const params = new URLSearchParams()
+          params.set('layer', 'session')
+          params.set('sessionId', sessionId)
+          if (folder) params.set('folder', folder)
+          const data = await getJson(`/catalog?${params.toString()}`)
+          if (current !== generation.current) return
+          setCatalog(normalizeSkillCatalog(data))
+        } catch (e) {
+          if (current !== generation.current) return
+          setError(e.message || String(e))
+        } finally {
+          if (current === generation.current) setLoading(false)
+        }
+      }, [sessionId, folder])
+
+      useEffect(() => {
+        load()
+      }, [load])
+
+      const toggle = useCallback(
+        async (ids, on) => {
+          if (busy || !ids || ids.length === 0) return
+          setBusy(true)
+          setError(null)
+          try {
+            const data = await postJson(
+              '/toggle',
+              Object.assign({ layer: 'session', kind: 'ids', ids, on, sessionId }, folder ? { folder } : {})
+            )
+            setCatalog(normalizeSkillCatalog(data))
+            notifyChanged('session')
+            refreshAutocomplete()
+          } catch (e) {
+            setError(e.message || String(e))
+          } finally {
+            setBusy(false)
+          }
+        },
+        [busy, folder, sessionId]
+      )
+
+      const all = catalog ? collectSkills(catalog.tree) : []
+      const q = query.trim().toLowerCase()
+      const visible = q ? all.filter((skill) => matchesSkill(skill, q)) : all
+      const groups = groupByCategory(visible)
+
+      return h(
+        'div',
+        { style: { display: 'flex', flexDirection: 'column', gap: 8, minHeight: 0, flex: '1 1 auto', height: '100%' } },
+        h(
+          'div',
+          { style: { display: 'flex', alignItems: 'center', gap: 8 } },
+          h('span', { style: { fontSize: 13, fontWeight: 600, color: C.text } }, '本对话技能'),
+          h(Pill, { tone: '' }, `${all.length} 项`),
+          h('span', { style: { flex: 1 } }),
+          h(
+            'button',
+            {
+              type: 'button',
+              onClick: onClose,
+              title: '关闭',
+              'aria-label': '关闭',
+              style: {
+                border: 'none',
+                background: 'transparent',
+                color: C.text2,
+                cursor: 'pointer',
+                fontSize: 16,
+                lineHeight: 1,
+                padding: '2px 4px',
+              },
+            },
+            '×'
+          )
+        ),
+        h(
+          'div',
+          {
+            style: {
+              display: 'flex',
+              alignItems: 'center',
+              gap: 6,
+              height: 28,
+              padding: '0 8px',
+              border: `1px solid ${C.line}`,
+              borderRadius: 7,
+              background: C.panel,
+              color: C.text2,
+            },
+          },
+          h(IconSearch, { size: 13 }),
+          h('input', {
+            value: query,
+            onChange: (e) => setQuery(e.target.value),
+            placeholder: '搜索本对话技能…',
+            'aria-label': '搜索本对话技能',
+            style: {
+              flex: 1,
+              minWidth: 0,
+              height: '100%',
+              border: 'none',
+              outline: 'none',
+              background: 'transparent',
+              color: C.text,
+              fontSize: 12,
+              fontFamily: 'inherit',
+            },
+          })
+        ),
+        error
+          ? h(
+              'div',
+              {
+                style: {
+                  fontSize: 11.5,
+                  lineHeight: 1.6,
+                  color: C.err,
+                  border: `1px solid ${C.err}44`,
+                  background: `${C.err}14`,
+                  borderRadius: 7,
+                  padding: '6px 8px',
+                },
+              },
+              error
+            )
+          : null,
+        h(
+          'div',
+          {
+            style: {
+              flex: '1 1 auto',
+              minHeight: 0,
+              overflowY: 'auto',
+              overflowX: 'hidden',
+              overscrollBehavior: 'contain',
+              paddingRight: 2,
+            },
+          },
+          loading && !catalog
+            ? h('div', { style: { fontSize: 12, color: C.text2, padding: 8 } }, '读取中…')
+            : groups.length === 0
+              ? h('div', { style: { fontSize: 12, color: C.text2, padding: 8 } }, q ? '没有匹配的技能。' : '这个对话暂时没有可用技能。')
+              : groups.map(({ category, skills: list }) =>
+                  h(
+                    'div',
+                    { key: category.id, style: { marginBottom: 6 } },
+                    h(
+                      'div',
+                      { style: { display: 'flex', alignItems: 'center', gap: 6, padding: '4px 4px 3px' } },
+                      h('span', { style: { fontSize: 11, fontWeight: 600, color: C.text2 } }, category.label),
+                      h('span', { style: { fontSize: 10.5, color: C.text2, opacity: 0.75 } }, String(list.length))
+                    ),
+                    list.map((skill) =>
+                      h(
+                        'div',
+                        {
+                          key: skill.id,
+                          style: {
+                            display: 'grid',
+                            gridTemplateColumns: 'minmax(0,1fr) auto',
+                            alignItems: 'center',
+                            gap: 8,
+                            minHeight: 28,
+                            padding: '2px 4px',
+                            borderRadius: 6,
+                          },
+                        },
+                        h(
+                          'span',
+                          {
+                            title: skill.description || skill.path,
+                            style: {
+                              fontSize: 12,
+                              color: C.text,
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                            },
+                          },
+                          skill.name
+                        ),
+                        h(Switch, {
+                          state: skill.gate,
+                          disabled: busy,
+                          label: `${skill.name}：${skill.gate === 'on' ? '开启' : '关闭'}`,
+                          onChange: (on) => toggle([skill.id], on),
+                        })
+                      )
+                    )
+                  )
+                )
+        ),
+        h(
+          'div',
+          { style: { fontSize: 10.5, color: C.text2, lineHeight: 1.6 } },
+          '只影响当前对话；全局值仍由「拓展」里的技能页管理。'
+        )
+      )
+    }
+
+    function SkillChip(props) {
+      const sessionId = props.sessionId
+      const folder = props.useSessions((list) => (list.byId && props.sessionId && list.byId[props.sessionId] ? list.byId[props.sessionId].cwd : '')) || ''
+      SESSION_HINT.sessionId = sessionId || ''
+      SESSION_HINT.folder = folder
+
+      const [open, setOpen] = useState(false)
+      const [pos, setPos] = useState(null)
+      const [hover, setHover] = useState(false)
+      const triggerRef = useRef(null)
+      const panelRef = useRef(null)
+
+      const place = useCallback(() => {
+        const node = triggerRef.current
+        if (!node) return
+        const rect = node.getBoundingClientRect()
+        const width = Math.min(400, window.innerWidth - 24)
+        const left = Math.max(12, Math.min(rect.left, window.innerWidth - width - 12))
+        const bottom = Math.max(12, window.innerHeight - rect.top + 8)
+        setPos({ left, bottom, width, maxHeight: Math.min(560, Math.max(260, rect.top - 24)) })
+      }, [])
+
+      useEffect(() => {
+        if (!open) return undefined
+        place()
+        const onPointer = (event) => {
+          if (!(event.target instanceof Node)) return
+          if (triggerRef.current && triggerRef.current.contains(event.target)) return
+          if (panelRef.current && panelRef.current.contains(event.target)) return
+          setOpen(false)
+        }
+        const onKey = (event) => {
+          if (event.key !== 'Escape') return
+          event.preventDefault()
+          setOpen(false)
+        }
+        const onResize = () => place()
+        document.addEventListener('pointerdown', onPointer)
+        document.addEventListener('keydown', onKey)
+        window.addEventListener('resize', onResize)
+        return () => {
+          document.removeEventListener('pointerdown', onPointer)
+          document.removeEventListener('keydown', onKey)
+          window.removeEventListener('resize', onResize)
+        }
+      }, [open, place])
+
+      const panel =
+        open && pos
+          ? ReactDOM.createPortal(
+              h(
+                'div',
+                {
+                  ref: panelRef,
+                  role: 'dialog',
+                  'aria-label': '本对话技能',
+                  style: {
+                    position: 'fixed',
+                    left: pos.left,
+                    bottom: pos.bottom,
+                    width: pos.width,
+                    maxHeight: pos.maxHeight,
+                    zIndex: 1200,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    overflow: 'hidden',
+                    boxSizing: 'border-box',
+                    padding: '10px 11px',
+                    border: `1px solid ${C.line2}`,
+                    borderRadius: 10,
+                    background: C.panel,
+                    boxShadow: '0 10px 30px rgba(0,0,0,.18)',
+                    color: C.text,
+                  },
+                },
+                h(SessionSkillPanel, {
+                  sessionId,
+                  folder,
+                  onClose: () => setOpen(false),
+                })
+              ),
+              document.body
+            )
+          : null
+
+      return h(
+        'span',
+        { style: { display: 'inline-flex', position: 'relative' } },
+        h(
+          'button',
+          {
+            ref: triggerRef,
+            type: 'button',
+            'aria-expanded': open,
+            'aria-haspopup': 'dialog',
+            title: '本对话技能开关',
+            onClick: () => setOpen((value) => !value),
+            onMouseEnter: () => setHover(true),
+            onMouseLeave: () => setHover(false),
+            style: {
+              height: 30,
+              minWidth: 0,
+              padding: '0 8px 0 7px',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 6,
+              border: '1px solid transparent',
+              borderRadius: 8,
+              outline: 'none',
+              background: open || hover ? 'var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,.14))' : 'transparent',
+              color: C.text2,
+              cursor: 'pointer',
+              fontSize: 13,
+              fontWeight: 500,
+              lineHeight: '20px',
+              fontFamily: 'inherit',
+              whiteSpace: 'nowrap',
+              transition: 'background-color .1s ease, color .1s ease',
+            },
+          },
+          h(IconSkill, { size: 16 }),
+          h('span', { style: { whiteSpace: 'nowrap' } }, '技能'),
+          h(
+            'span',
+            {
+              style: {
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                flex: 'none',
+                color: C.text2,
+                opacity: 0.7,
+                transform: open ? 'rotate(180deg)' : 'none',
+                transition: 'transform .12s ease',
+              },
+            },
+            h(IconChevronDown, { size: 14 })
+          )
+        ),
+        panel
+      )
+    }
+
+    const ITEM = {
+      id: 'skillhub',
+      name: { zh: '技能与 MCP', en: 'Skills & MCP' },
+      desc: {
+        zh: '统一管理本机技能、技能包与 MCP 连接器，可按组批量开关',
+        en: 'Manage local skills, skill packs and MCP connectors, with grouped bulk switches',
+      },
+      order: 20,
+      pluginName: 'dsh-ext-skillhub',
+      icon: IconSkill,
+      Badge,
+      Page: SkillHubPage,
+    }
+
+    function apply(ctx) {
+      let timer = null
+      let disposeItem = null
+      let tries = 0
+
+      try {
+        const loader = ctx.get && ctx.get('loader')
+        if (loader) {
+          const refresher = createSlashRefresh(loader)
+          slashRefresher = refresher
+          ctx.effect(() => {
+            refresher.refresh().catch((error) => {
+              console.warn(`[${NS}] 技能补全刷新失败`, error)
+            })
+            return () => {
+              if (slashRefresher === refresher) slashRefresher = null
+              refresher.dispose()
+            }
+          }, `${NS}: autocomplete refresh`)
+        }
+      } catch (e) {
+        console.warn(`[${NS}] 初始化技能补全刷新失败`, e)
+      }
+
+      const attach = () => {
+        const hub = (ctx.get && ctx.get('extensionHub')) || window.__DSH_EXTENSION_HUB__
+        if (hub && typeof hub.register === 'function') {
+          disposeItem = hub.register(ITEM)
+          return
+        }
+        if (++tries > 75) {
+          console.warn(`[${NS}] 没有找到 extensionHub，卡片未注册`)
+          return
+        }
+        timer = setTimeout(attach, 200)
+      }
+
+      ctx.effect(() => {
+        attach()
+        return () => {
+          if (timer) clearTimeout(timer)
+          if (typeof disposeItem === 'function') disposeItem()
+          disposeItem = null
+        }
+      }, `${NS}: register card`)
+
+      try {
+        ctx.slots.inject('conversation.input.left', () =>
+          ctx.slots.register(
+            {
+              name: 'conversation.input.left',
+              id: 'dsh-ext-skillhub',
+              order: 40,
+              label: () => '技能',
+            },
+            SkillChip
+          )
+        )
+      } catch (e) {
+        console.warn(`[${NS}] 注册输入框技能胶囊失败`, e)
+      }
+    }
+
+    return { apply, inject: ['slots', 'loader'] }
+  },
+})
