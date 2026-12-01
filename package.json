@@ -1,7 +1,7 @@
 {
   "name": "dsh-ext-skillhub",
-  "version": "1.1.2",
-  "description": "把本机技能与 MCP 连接器统一收进 dsh 的「拓展」，并提供输入框「本对话技能」胶囊。",
+  "version": "1.2.0",
+  "description": "把本机技能与 MCP 连接器统一收进 dsh 的「拓展」：分类开关、添加与删除，并提供输入框「本对话技能」胶囊。",
   "type": "module",
   "license": "MIT",
   "keywords": [

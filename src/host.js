@@ -1,8 +1,8 @@
 import { homedir } from "node:os";
-import { basename, dirname, join, posix, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import z from "@deepseek-ai/schemastery";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { scopeOf } from "@deepseek-ai/dsh-scope";
 //#region lib/types/propagation.js
 /** Legacy documents retain their current values until the next relevant write. */
@@ -1427,6 +1427,44 @@ var SkillHub = class {
 		symlinkSync(real, dest, "junction");
 		return this.catalog({});
 	}
+	homeRoot(home) {
+		if (home !== "agent" && home !== "dsh") throw new Error("invalid skill home");
+		return home === "agent" ? this.paths.agentHome : this.paths.dshHome;
+	}
+	/** Write a new single-file skill package under the chosen home. */
+	createSkill(input) {
+		const name = String(input.name ?? "").trim();
+		if (!isHostSkillName(name)) throw new Error("skill name must be kebab-case (a-z, 0-9, single dashes)");
+		const description = String(input.description ?? "").replace(/\s+/g, " ").trim();
+		if (description === "") throw new Error("description required");
+		if (description.includes("---")) throw new Error("description must not contain ---");
+		const root = this.homeRoot(input.home ?? "dsh");
+		const directory = join(root, name);
+		if (existsSync(directory)) throw new Error(`skill "${name}" already exists in the ${String(input.home ?? "dsh")} home`);
+		mkdirSync(directory, { recursive: true });
+		const body = String(input.content ?? "").replace(/^\uFEFF/, "").trimEnd();
+		const text = ["---", `name: ${name}`, `description: ${description}`, "---", "", body, ""].join("\n");
+		writeFileSync(join(directory, "SKILL.md"), text, { mode: 384 });
+		return this.catalog({});
+	}
+	/**
+	 * Remove one discovered skill from disk. The directory must stay inside its
+	 * skill home: an installed pack that is a symlink loses only the link, and a
+	 * root-level skill file loses only that file.
+	 */
+	deleteSkill(id) {
+		const skill = this.catalog({}).inventory.find((entry) => entry.id === id);
+		if (skill === void 0) throw new Error("skill not found; refresh the list");
+		const root = resolve(this.homeRoot(skill.home));
+		const directory = resolve(skill.directory);
+		const rel = relative(root, directory);
+		const inside = rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+		if (directory !== root && !inside) throw new Error("refusing to delete a skill outside its skills home");
+		if (directory === root) unlinkSync(skill.path);
+		else if (lstatSync(directory).isSymbolicLink()) unlinkSync(directory);
+		else rmSync(directory, { recursive: true, force: false });
+		return this.catalog({});
+	}
 };
 //#endregion
 //#region lib/types/http.js
@@ -1495,6 +1533,63 @@ function query(url) {
 function isSkillIdList(value) {
 	return Array.isArray(value) && value.every((id) => typeof id === "string" && id !== "");
 }
+/** A validation refusal the HTTP layer reports as 400 instead of 500. */
+var ClientError = class extends Error {
+};
+const MCP_SERVER_NAME = /^[A-Za-z0-9_-]{1,32}$/;
+function stringMap(value, field) {
+	if (value === void 0) return {};
+	if (typeof value !== "object" || value === null || Array.isArray(value)) throw new ClientError(`${field} must be an object of strings`);
+	const out = {};
+	for (const [key, raw] of Object.entries(value)) {
+		if (key === "" || typeof raw !== "string") throw new ClientError(`${field} must be an object of strings`);
+		out[key] = raw;
+	}
+	return out;
+}
+function mcpEntry(body) {
+	const name = body["name"];
+	if (typeof name !== "string" || !MCP_SERVER_NAME.test(name)) throw new ClientError("MCP name must be 1-32 letters, digits, underscores, or dashes");
+	const transport = body["transport"];
+	const enabled = body["enabled"] !== false;
+	if (transport === "stdio") {
+		const command = typeof body["command"] === "string" ? body["command"].trim() : "";
+		if (command === "") throw new ClientError("a stdio connector requires a command");
+		const args = body["args"] === void 0 ? [] : body["args"];
+		if (!Array.isArray(args) || args.some((arg) => typeof arg !== "string")) throw new ClientError("args must be a string array");
+		return {
+			name,
+			entry: {
+				transport: "stdio",
+				command,
+				args: [...args],
+				env: stringMap(body["env"], "env"),
+				cwd: typeof body["cwd"] === "string" ? body["cwd"] : "",
+				url: "",
+				headers: {},
+				enabled
+			}
+		};
+	}
+	if (transport === "streamable-http") {
+		const url = typeof body["url"] === "string" ? body["url"].trim() : "";
+		if (url === "") throw new ClientError("a streamable-http connector requires a url");
+		return {
+			name,
+			entry: {
+				transport: "streamable-http",
+				command: "",
+				args: [],
+				env: {},
+				cwd: "",
+				url,
+				headers: stringMap(body["headers"], "headers"),
+				enabled
+			}
+		};
+	}
+	throw new ClientError("transport must be stdio or streamable-http");
+}
 function visibilityTarget(body) {
 	const kind = body["kind"];
 	if (kind === "all") return { kind: "all" };
@@ -1525,7 +1620,9 @@ function toggleTarget(body) {
 		on: body["on"]
 	};
 }
-function handleSkillHubHttp(hub, invalidate, requestRejection, mcp) {
+function handleSkillHubHttp(hub, invalidate, requestRejection, mcp, extras = {}) {
+	const mcpConfig = extras.mcpConfig;
+	const externalSkills = extras.externalSkills;
 	return async (req, res) => {
 		try {
 			const host = req.headers.host ?? "127.0.0.1";
@@ -1545,11 +1642,21 @@ function handleSkillHubHttp(hub, invalidate, requestRejection, mcp) {
 					send(res, 503, { error: "MCP visibility unavailable" });
 					return;
 				}
-				send(res, 200, mcp.catalog(query(url)));
+				const catalog = mcp.catalog(query(url));
+				send(res, 200, {
+					...catalog,
+					configured: mcpConfig === void 0 ? [] : mcpConfig.servers(),
+					editable: mcpConfig === void 0 ? false : mcpConfig.available()
+				});
 				return;
 			}
 			if (req.method === "GET" && (path === "/catalog" || path === "/")) {
-				send(res, 200, clientCatalog(hub.catalog(query(url))));
+				const catalog = hub.catalog(query(url));
+				const external = externalSkills === void 0 ? [] : await externalSkills(url);
+				send(res, 200, {
+					...clientCatalog(catalog),
+					external
+				});
 				return;
 			}
 			if (req.method !== "POST") {
@@ -1627,10 +1734,42 @@ function handleSkillHubHttp(hub, invalidate, requestRejection, mcp) {
 				send(res, 200, clientCatalog(catalog));
 				return;
 			}
+			if (path === "/skill/create") {
+				const catalog = hub.createSkill({
+					name: body["name"],
+					description: body["description"],
+					content: body["content"],
+					home: body["home"] === "agent" ? "agent" : "dsh"
+				});
+				invalidate();
+				send(res, 200, clientCatalog(catalog));
+				return;
+			}
+			if (path === "/skill/delete") {
+				if (typeof body["id"] !== "string") throw new ClientError("skill id required");
+				const catalog = hub.deleteSkill(body["id"]);
+				invalidate();
+				send(res, 200, clientCatalog(catalog));
+				return;
+			}
+			if (path === "/mcp/add") {
+				if (mcpConfig === void 0 || !mcpConfig.available()) throw new ClientError("MCP settings are not writable in this profile");
+				const parsed = mcpEntry(body);
+				await mcpConfig.add(parsed.name, parsed.entry);
+				send(res, 200, { ok: true, name: parsed.name });
+				return;
+			}
+			if (path === "/mcp/delete") {
+				if (mcpConfig === void 0 || !mcpConfig.available()) throw new ClientError("MCP settings are not writable in this profile");
+				if (typeof body["name"] !== "string") throw new ClientError("MCP server name required");
+				await mcpConfig.remove(body["name"]);
+				send(res, 200, { ok: true });
+				return;
+			}
 			send(res, 404, { error: "not found" });
 		} catch (error) {
 			const message = String(error);
-			send(res, !/visibility document/i.test(message) && /required|invalid|must be|no longer registered|Cannot fully hide/i.test(message) ? 400 : 500, { error: message });
+			send(res, error instanceof ClientError || !/visibility document/i.test(message) && /required|invalid|must be|no longer registered|Cannot fully hide/i.test(message) ? 400 : 500, { error: message });
 		}
 	};
 }
@@ -1803,7 +1942,9 @@ function defaultStoreDir() {
 }
 function apply(ctx, config) {
 	console.log("[dsh-ext-skillhub] loaded");
+	let settingsRef;
 	ctx.inject(["settings"], (settingsCtx) => {
+		settingsRef = settingsCtx.settings;
 		settingsCtx.effect(() => settingsCtx.settings.configure({ auto: true }, ctx.fiber));
 	});
 	if (config.enabled.get() === false) {
@@ -1824,8 +1965,74 @@ function apply(ctx, config) {
 	const invalidate = () => {
 		control?.invalidate();
 	};
+	/**
+	 * MCP entries live in the profile's own `mcp-manager` settings, so the DSH
+	 * configuration and this page always describe the same fleet.
+	 */
+	const mcpConfig = {
+		available() {
+			return settingsRef !== void 0;
+		},
+		servers() {
+			if (settingsRef === void 0 || typeof settingsRef.describe !== "function") return [];
+			try {
+				const row = settingsRef.describe().find((entry) => entry.ns === "mcp-manager");
+				const servers = row?.value?.["servers"];
+				return servers === void 0 || servers === null || typeof servers !== "object" ? [] : Object.keys(servers);
+			} catch {
+				return [];
+			}
+		},
+		async add(name, entry) {
+			if (settingsRef === void 0) throw new ClientError("MCP settings are not writable in this profile");
+			await settingsRef.update("mcp-manager", { servers: { [name]: entry } });
+		},
+		async remove(name) {
+			if (settingsRef === void 0) throw new ClientError("MCP settings are not writable in this profile");
+			await settingsRef.mutate("mcp-manager", [{ op: "unset", path: ["servers", name] }]);
+		}
+	};
+	/**
+	 * Skills owned by other providers (presets, plugins) never appear in the home
+	 * walk; list them from the registry so this page matches the `/` palette.
+	 */
+	const externalSkills = async (url) => {
+		const skills = ctx.get("skills");
+		if (skills === void 0 || typeof skills.list !== "function") return [];
+		const sessionId = url.searchParams.get("sessionId") ?? "";
+		const folder = url.searchParams.get("folder") ?? "";
+		let scope;
+		const agents = ctx.get("agents");
+		if (sessionId !== "" && agents !== void 0) for (const agent of agents.list()) if (sessionIdOfAgent(agent) === sessionId) {
+			scope = agent;
+			break;
+		}
+		const options = {};
+		if (scope !== void 0) options.scope = scope;
+		if (folder !== "") options.cwd = folder;
+		const list = await skills.list(options);
+		const homes = [resolve(hub.paths.agentHome), resolve(hub.paths.dshHome)];
+		const inHome = (path) => {
+			for (const home of homes) {
+				const rel = relative(home, path);
+				if (rel !== "" && !rel.startsWith("..") && !isAbsolute(rel)) return true;
+			}
+			return false;
+		};
+		return list.filter((skill) => skill.provider !== "skillhub" && skill.provider !== "skillhub-propagation" && (typeof skill.path !== "string" || !inHome(resolve(skill.path)))).map((skill) => ({
+			name: skill.name,
+			description: skill.description,
+			provider: skill.provider,
+			source: skill.source,
+			modelInvocable: skill.invocation.modelInvocable,
+			userInvocable: skill.invocation.userInvocable
+		}));
+	};
 	const connection = ctx.get("connection");
-	const handler = handleSkillHubHttp(hub, invalidate, (request) => connection === void 0 ? 401 : connection.requestRejection(request), mcp);
+	const handler = handleSkillHubHttp(hub, invalidate, (request) => connection === void 0 ? 401 : connection.requestRejection(request), mcp, {
+		mcpConfig,
+		externalSkills
+	});
 	ctx.effect(() => ctx.webServer.register({
 		kind: "prefix",
 		path: "/skillhub",

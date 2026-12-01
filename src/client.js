@@ -1,11 +1,11 @@
 // dsh-ext-skillhub：浏览器侧。
 //
-// 这个包不自己开侧栏，也不复制 skillhub 的前端组件。
-// 它向「拓展」注册一张卡，卡的二级页直接调用 @aa2246740/dsh-skillhub 的宿主接口：
-//   GET  /skillhub/catalog?layer=&folder=&sessionId=
-//   POST /skillhub/toggle
-//   GET  /skillhub/mcp/catalog?...
-//   POST /skillhub/mcp/toggle
+// 这个包不自己开侧栏，只向「拓展」注册一张卡，卡的二级页调用本包宿主的接口：
+//   GET  /skillhub/catalog?layer=&folder=&sessionId=（含 external：其他 provider 的技能）
+//   POST /skillhub/toggle | /skillhub/inherit
+//   POST /skillhub/skill/create | /skillhub/skill/delete | /skillhub/install
+//   GET  /skillhub/mcp/catalog（含 configured：可删除的配置项）
+//   POST /skillhub/mcp/toggle | /skillhub/mcp/inherit | /skillhub/mcp/add | /skillhub/mcp/delete
 //
 // 控件全部自绘，只使用当前主题真实存在的 --dsw-alias-* token，并带兜底。
 // 这样不再依赖会漂移的 client-ui-primitives / useAnchoredPosition。
@@ -50,7 +50,7 @@ window.__ModuleLoader__.load({
       const text = await res.text()
       const trimmed = text.trimStart().toLowerCase()
       if (trimmed.startsWith('<!doctype') || trimmed.startsWith('<html')) {
-        throw new Error('SkillHub 宿主接口不可用：请确认 @aa2246740/dsh-skillhub 已启用，并重启 dsh web')
+        throw new Error('SkillHub 宿主接口不可用：请确认 dsh-ext-skillhub 已启用，并重启 dsh web')
       }
       let data = null
       if (text) {
@@ -182,18 +182,26 @@ window.__ModuleLoader__.load({
       return collectSkills(nodes).length
     }
 
-    // 删除 TavernWeave / 酒馆相关技能后，只保留两个分类：
-    // 写作（humanizer / rewrite-natural-prose）与系统提示词（其余）。
+    // 分类只看技能自身的名称、来源与描述关键词，未知技能落到「其他」。
+    function skillNameOf(skill) {
+      return `${skill.name || ''} ${skill.provider || ''}`
+    }
+
     const CATEGORY_RULES = [
-      { id: 'writing', label: '写作', test: (s) => /humanizer|prose|rewrite|natural|润色|去\s*AI|文风/i.test(`${s.name} ${s.description || ''}`) },
-      { id: 'system', label: '系统提示词', test: () => true },
+      { id: 'browser', label: '浏览器控制', test: (s) => /browser|bsk|浏览器/i.test(skillNameOf(s)) },
+      { id: 'office', label: '办公文档', test: (s) => /office|docx|pptx|xlsx|powerpoint|文档/i.test(skillNameOf(s)) },
+      { id: 'writing', label: '写作', test: (s) => /humanizer|prose|rewrite|natural|润色|去\s*AI|文风/i.test(`${skillNameOf(s)} ${s.description || ''}`) },
+      { id: 'quality', label: '代码质量', test: (s) => /code-quality|code quality|review|audit|refactor|lint|重构|审查/i.test(skillNameOf(s)) },
+      { id: 'system', label: '系统与文档', test: (s) => /dsh-doc|diagnose|find-skill|prompt|提示词|系统/i.test(skillNameOf(s)) },
     ]
+
+    const CATEGORY_OTHER = { id: 'other', label: '其他' }
 
     function categoryOf(skill) {
       for (const rule of CATEGORY_RULES) {
-        if (rule.test(skill)) return rule
+        if (rule.test(skill)) return { id: rule.id, label: rule.label }
       }
-      return { id: 'system', label: '系统提示词' }
+      return CATEGORY_OTHER
     }
 
     function groupByCategory(skills) {
@@ -209,6 +217,22 @@ window.__ModuleLoader__.load({
         .map((group) => ({
           category: group.category,
           skills: group.skills.slice().sort((a, b) => String(a.name).localeCompare(String(b.name))),
+        }))
+    }
+
+    // 其他 provider（预设、插件）提供的技能不在技能目录里，但会出现在 / 列表。
+    function externalRows(external, managed) {
+      const taken = new Set((managed || []).map((skill) => skill.name))
+      return (external || [])
+        .filter((skill) => skill && typeof skill.name === 'string' && !taken.has(skill.name))
+        .map((skill) => ({
+          id: `ext:${skill.name}`,
+          name: skill.name,
+          description: skill.description || '',
+          provider: skill.provider || '',
+          source: skill.source || '',
+          external: true,
+          gate: 'on',
         }))
     }
 
@@ -231,7 +255,8 @@ window.__ModuleLoader__.load({
       if (!q) return true
       return (
         String(skill.name || '').toLowerCase().indexOf(q) >= 0 ||
-        String(skill.description || '').toLowerCase().indexOf(q) >= 0
+        String(skill.description || '').toLowerCase().indexOf(q) >= 0 ||
+        String(skill.provider || '').toLowerCase().indexOf(q) >= 0
       )
     }
 
@@ -303,6 +328,41 @@ window.__ModuleLoader__.load({
         localStorage.setItem(COLLECTION_KEY, JSON.stringify(next))
       } catch {}
     }
+
+    // ---------------- 添加 / 删除 ----------------
+    function parseEnvText(text) {
+      const out = {}
+      for (const line of String(text || '').split(/\r?\n/)) {
+        const trimmed = line.trim()
+        if (trimmed === '' || trimmed.startsWith('#')) continue
+        const at = trimmed.indexOf('=')
+        if (at <= 0) continue
+        out[trimmed.slice(0, at).trim()] = trimmed.slice(at + 1).trim()
+      }
+      return out
+    }
+
+    function parseArgsText(text) {
+      const trimmed = String(text || '').trim()
+      return trimmed === '' ? [] : trimmed.split(/\s+/)
+    }
+
+    function parseHeadersText(text) {
+      const out = {}
+      for (const line of String(text || '').split(/\r?\n/)) {
+        const trimmed = line.trim()
+        if (trimmed === '' || trimmed.startsWith('#')) continue
+        const atEq = trimmed.indexOf('=')
+        const atColon = trimmed.indexOf(':')
+        const at = atEq < 0 ? atColon : atColon < 0 ? atEq : Math.min(atEq, atColon)
+        if (at <= 0) continue
+        out[trimmed.slice(0, at).trim()] = trimmed.slice(at + 1).trim()
+      }
+      return out
+    }
+
+    const BLANK_SKILL_FORM = { mode: 'create', name: '', description: '', content: '', path: '', home: 'dsh' }
+    const BLANK_MCP_FORM = { transport: 'stdio', name: '', command: '', args: '', env: '', url: '', headers: '' }
 
     // ---------------- 当前会话 ----------------
     const NO_SESSION = { sessionId: '', folder: '' }
@@ -481,6 +541,86 @@ window.__ModuleLoader__.load({
           },
         },
         children
+      )
+    }
+
+    function TextInput({ value, onChange, placeholder, mono }) {
+      return h('input', {
+        type: 'text',
+        value: value || '',
+        placeholder,
+        spellCheck: false,
+        onChange: (e) => onChange(e.target.value),
+        style: {
+          width: '100%',
+          height: 30,
+          boxSizing: 'border-box',
+          padding: '0 9px',
+          borderRadius: 7,
+          border: `1px solid ${C.line}`,
+          background: C.panel,
+          color: C.text,
+          fontSize: 12.5,
+          outline: 'none',
+          fontFamily: mono ? C.mono : 'inherit',
+        },
+      })
+    }
+
+    function TextArea({ value, onChange, placeholder, rows }) {
+      return h('textarea', {
+        value: value || '',
+        placeholder,
+        rows: rows || 4,
+        spellCheck: false,
+        onChange: (e) => onChange(e.target.value),
+        style: {
+          width: '100%',
+          boxSizing: 'border-box',
+          padding: '7px 9px',
+          borderRadius: 7,
+          border: `1px solid ${C.line}`,
+          background: C.panel,
+          color: C.text,
+          fontSize: 12.5,
+          lineHeight: 1.6,
+          outline: 'none',
+          resize: 'vertical',
+          fontFamily: C.mono,
+        },
+      })
+    }
+
+    function SelectBox({ value, onChange, options }) {
+      return h(
+        'select',
+        {
+          value,
+          onChange: (e) => onChange(e.target.value),
+          style: {
+            height: 30,
+            width: '100%',
+            boxSizing: 'border-box',
+            padding: '0 7px',
+            borderRadius: 7,
+            border: `1px solid ${C.line}`,
+            background: C.panel,
+            color: C.text,
+            fontSize: 12.5,
+            outline: 'none',
+          },
+        },
+        options.map((opt) => h('option', { key: opt.value, value: opt.value }, opt.label))
+      )
+    }
+
+    function Field({ label, hint, children }) {
+      return h(
+        'div',
+        { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
+        h('span', { style: { fontSize: 11.5, color: C.text2 } }, label),
+        children,
+        hint ? h('span', { style: { fontSize: 11, color: C.text2, opacity: 0.8 } }, hint) : null
       )
     }
 
@@ -683,6 +823,10 @@ window.__ModuleLoader__.load({
       const [expanded, setExpanded] = useState({})
       const [collections, setCollections] = useState(loadCollections)
       const [composer, setComposer] = useState(null)
+      const [external, setExternal] = useState([])
+      const [addSkill, setAddSkill] = useState(null)
+      const [addMcp, setAddMcp] = useState(null)
+      const [saving, setSaving] = useState(false)
       const generation = useRef(0)
 
       const layerReady =
@@ -710,6 +854,7 @@ window.__ModuleLoader__.load({
           if (current !== generation.current) return
           setSkills(normalizeSkillCatalog(skillData))
           setMcp(normalizeMcpCatalog(mcpData))
+          setExternal(Array.isArray(skillData.external) ? skillData.external : [])
         } catch (e) {
           if (current !== generation.current) return
           setError(e.message || String(e))
@@ -810,7 +955,104 @@ window.__ModuleLoader__.load({
         [mcp, toggleMcp]
       )
 
+      const removeSkill = useCallback(
+        async (skill) => {
+          if (busy || !skill) return
+          const where = skill.directory || skill.path || ''
+          if (!window.confirm(`删除技能「${skill.name}」？\n\n${where}\n\n会从磁盘移除，无法撤销。`)) return
+          setBusy(true)
+          setError(null)
+          try {
+            const data = await postJson('/skill/delete', { id: skill.id })
+            setSkills(normalizeSkillCatalog(data))
+            setNotice(`已删除技能「${skill.name}」`)
+            notifyChanged(layer)
+            refreshAutocomplete()
+            load()
+          } catch (e) {
+            setError(e.message || String(e))
+          } finally {
+            setBusy(false)
+          }
+        },
+        [busy, layer, load]
+      )
+
+      const removeMcp = useCallback(
+        async (server) => {
+          if (busy || !server) return
+          if (!window.confirm(`删除 MCP 连接器「${server.name}」？\n\n会从 DSH 的 MCP 配置中移除。`)) return
+          setBusy(true)
+          setError(null)
+          try {
+            await postJson('/mcp/delete', { name: server.name })
+            setNotice(`已删除连接器「${server.name}」`)
+            notifyChanged(layer)
+            await load()
+          } catch (e) {
+            setError(e.message || String(e))
+          } finally {
+            setBusy(false)
+          }
+        },
+        [busy, layer, load]
+      )
+
+      const submitSkill = useCallback(async () => {
+        if (!addSkill || saving) return
+        setSaving(true)
+        setError(null)
+        try {
+          if (addSkill.mode === 'import') {
+            await postJson('/install', { sourceDir: addSkill.path.trim(), home: addSkill.home })
+          } else {
+            await postJson('/skill/create', {
+              name: addSkill.name.trim(),
+              description: addSkill.description.trim(),
+              content: addSkill.content,
+              home: addSkill.home,
+            })
+          }
+          setNotice(addSkill.mode === 'import' ? '已导入技能目录' : `已创建技能「${addSkill.name.trim()}」`)
+          setAddSkill(null)
+          notifyChanged(layer)
+          refreshAutocomplete()
+          await load()
+        } catch (e) {
+          setError(e.message || String(e))
+        } finally {
+          setSaving(false)
+        }
+      }, [addSkill, saving, layer, load])
+
+      const submitMcp = useCallback(async () => {
+        if (!addMcp || saving) return
+        setSaving(true)
+        setError(null)
+        try {
+          const body = { name: addMcp.name.trim(), transport: addMcp.transport, enabled: true }
+          if (addMcp.transport === 'stdio') {
+            body.command = addMcp.command.trim()
+            body.args = parseArgsText(addMcp.args)
+            body.env = parseEnvText(addMcp.env)
+          } else {
+            body.url = addMcp.url.trim()
+            body.headers = parseHeadersText(addMcp.headers)
+          }
+          await postJson('/mcp/add', body)
+          setNotice(`已把连接器「${body.name}」写入 MCP 配置`)
+          setAddMcp(null)
+          notifyChanged(layer)
+          await load()
+        } catch (e) {
+          setError(e.message || String(e))
+        } finally {
+          setSaving(false)
+        }
+      }, [addMcp, saving, layer, load])
+
       const allSkills = useMemo(() => (skills ? collectSkills(skills.tree) : []), [skills])
+      const extraSkills = useMemo(() => externalRows(external, allSkills), [external, allSkills])
       const skillGateById = useMemo(() => {
         const map = new Map()
         for (const skill of allSkills) map.set(skill.id, skill.gate)
@@ -830,10 +1072,38 @@ window.__ModuleLoader__.load({
         [mcp, q]
       )
       const mcpGroups = useMemo(() => groupServers(mcpServers), [mcpServers])
+      const configuredMcp = useMemo(() => new Set(mcp && Array.isArray(mcp.configured) ? mcp.configured : []), [mcp])
 
       const toggleNodeOpen = useCallback((key) => {
         setExpanded((current) => Object.assign({}, current, { [key]: !(current[key] ?? true) }))
       }, [])
+
+      const renderDelete = (name, onClick) =>
+        h(
+          'button',
+          {
+            type: 'button',
+            title: `删除 ${name}`,
+            'aria-label': `删除 ${name}`,
+            disabled: busy,
+            onClick: (e) => {
+              e.stopPropagation()
+              if (!busy) onClick()
+            },
+            style: {
+              border: 'none',
+              background: 'transparent',
+              color: C.err,
+              fontSize: 11.5,
+              lineHeight: '18px',
+              padding: '0 3px',
+              whiteSpace: 'nowrap',
+              cursor: busy ? 'not-allowed' : 'pointer',
+              opacity: busy ? 0.4 : 0.85,
+            },
+          },
+          '删除'
+        )
 
       const renderSkillLeaf = (skill, depth, label) =>
         h(
@@ -842,7 +1112,7 @@ window.__ModuleLoader__.load({
             key: `skill:${skill.id}`,
             style: {
               display: 'grid',
-              gridTemplateColumns: 'minmax(0,1fr) auto',
+              gridTemplateColumns: 'minmax(0,1fr) auto auto',
               alignItems: 'center',
               gap: 8,
               minHeight: 30,
@@ -869,7 +1139,43 @@ window.__ModuleLoader__.load({
             disabled: !layerReady || busy,
             label: `${skill.name}：${skill.gate === 'on' ? '开启' : '关闭'}`,
             onChange: (on) => toggleSkills([skill.id], on),
-          })
+          }),
+          renderDelete(skill.name, () => removeSkill(skill))
+        )
+
+      const renderExternalLeaf = (skill, depth) =>
+        h(
+          'div',
+          {
+            key: skill.id,
+            style: {
+              display: 'grid',
+              gridTemplateColumns: 'minmax(0,1fr) auto',
+              alignItems: 'center',
+              gap: 8,
+              minHeight: 30,
+              padding: `3px 6px 3px ${10 + depth * 16}px`,
+              borderRadius: 7,
+            },
+          },
+          h(
+            'div',
+            { style: { minWidth: 0, display: 'flex', alignItems: 'center', gap: 6 } },
+            h('span', { style: { width: 5, height: 5, borderRadius: 999, background: C.primary, opacity: 0.55, flex: 'none' } }),
+            h(
+              'span',
+              {
+                title: skill.description,
+                style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 12.5, color: C.text },
+              },
+              skill.name
+            )
+          ),
+          h(
+            'span',
+            { title: `由 ${skill.provider || '插件'} 提供，无法在这里开关或删除` },
+            h(Pill, { tone: '' }, skill.provider || '插件')
+          )
         )
 
       const renderSkillNode = (node, depth, key) => {
@@ -961,8 +1267,9 @@ window.__ModuleLoader__.load({
       }
 
       const renderCategoryGroups = () => {
-        const visible = q ? allSkills.filter((skill) => matchesSkill(skill, q)) : allSkills
-        const groups = groupByCategory(visible)
+        const managedVisible = q ? allSkills.filter((skill) => matchesSkill(skill, q)) : allSkills
+        const extraVisible = q ? extraSkills.filter((skill) => matchesSkill(skill, q)) : extraSkills
+        const groups = groupByCategory(managedVisible.concat(extraVisible))
         if (groups.length === 0) {
           return h(Empty, { title: '没有匹配的技能', desc: '换个关键词试试。' })
         }
@@ -970,8 +1277,9 @@ window.__ModuleLoader__.load({
           'div',
           { style: { display: 'flex', flexDirection: 'column', gap: 4, marginTop: 4 } },
           groups.map(({ category, skills: list }) => {
-            const ids = list.map((skill) => skill.id)
-            const gate = gateOfGates(list.map((skill) => skill.gate))
+            const managed = list.filter((skill) => !skill.external)
+            const ids = managed.map((skill) => skill.id)
+            const gate = gateOfGates(managed.map((skill) => skill.gate))
             const openKey = `cat:${category.id}`
             const open = q !== '' || (expanded[openKey] ?? true)
             return h(
@@ -1006,20 +1314,22 @@ window.__ModuleLoader__.load({
                   'div',
                   { style: { minWidth: 0, display: 'flex', alignItems: 'center', gap: 7 } },
                   h('span', { style: { fontSize: 12.5, fontWeight: 600, color: C.text } }, category.label),
-                  h(Pill, { tone: '' }, `${ids.length} 项`)
+                  h(Pill, { tone: '' }, `${list.length} 项`)
                 ),
-                h(Switch, {
-                  state: gate,
-                  disabled: !layerReady || busy || ids.length === 0,
-                  label: `${category.label}：批量开关`,
-                  onChange: (on) => toggleSkills(ids, on),
-                })
+                ids.length === 0
+                  ? null
+                  : h(Switch, {
+                      state: gate,
+                      disabled: !layerReady || busy,
+                      label: `${category.label}：批量开关`,
+                      onChange: (on) => toggleSkills(ids, on),
+                    })
               ),
               open
                 ? h(
                     'div',
                     { style: { marginTop: 2 } },
-                    list.map((skill) => renderSkillLeaf(skill, 1))
+                    list.map((skill) => (skill.external ? renderExternalLeaf(skill, 1) : renderSkillLeaf(skill, 1)))
                   )
                 : null
             )
@@ -1256,13 +1566,172 @@ window.__ModuleLoader__.load({
         )
       }
 
+      const formBox = {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 8,
+        border: `1px solid ${C.line}`,
+        borderRadius: 9,
+        background: C.card,
+        padding: '10px 11px',
+        marginBottom: 8,
+      }
+
+      const formTitle = (title, right) =>
+        h(
+          'div',
+          { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+          h('span', { style: { fontSize: 12.5, fontWeight: 600, color: C.text } }, title),
+          h('span', { style: { flex: 1 } }),
+          right
+        )
+
+      const renderAddSkill = () => {
+        if (!addSkill) return null
+        const create = addSkill.mode !== 'import'
+        const update = (patch) => setAddSkill(Object.assign({}, addSkill, patch))
+        return h(
+          'div',
+          { style: formBox },
+          formTitle(
+            '添加技能',
+            h(Segmented, {
+              value: addSkill.mode,
+              onChange: (mode) => update({ mode }),
+              options: [
+                { id: 'create', label: '新建技能' },
+                { id: 'import', label: '导入目录' },
+              ],
+            })
+          ),
+          create
+            ? [
+                h(
+                  Field,
+                  { key: 'name', label: '名称', hint: '小写字母、数字与连字符，例如 my-skill' },
+                  h(TextInput, { value: addSkill.name, mono: true, placeholder: 'my-skill', onChange: (v) => update({ name: v }) })
+                ),
+                h(
+                  Field,
+                  { key: 'description', label: '描述', hint: '一句话说明何时使用，会出现在 / 技能列表里' },
+                  h(TextInput, { value: addSkill.description, placeholder: '当用户需要…时使用', onChange: (v) => update({ description: v }) })
+                ),
+                h(
+                  Field,
+                  { key: 'content', label: '正文' },
+                  h(TextArea, { value: addSkill.content, rows: 6, placeholder: '# 技能说明\n\n具体步骤…', onChange: (v) => update({ content: v }) })
+                ),
+              ]
+            : h(
+                Field,
+                { key: 'path', label: '目录路径', hint: '该目录下需要已有 SKILL.md' },
+                h(TextInput, { value: addSkill.path, mono: true, placeholder: 'D:\\skills\\my-skill', onChange: (v) => update({ path: v }) })
+              ),
+          h(
+            Field,
+            { key: 'home', label: '存放位置' },
+            h(SelectBox, {
+              value: addSkill.home,
+              onChange: (v) => update({ home: v }),
+              options: [
+                { value: 'dsh', label: 'DSH 目录（~/.dsh/skills）' },
+                { value: 'agent', label: 'Agent 目录（~/.agents/skills）' },
+              ],
+            })
+          ),
+          h(
+            'div',
+            { style: { display: 'flex', gap: 6, justifyContent: 'flex-end' } },
+            h(Btn, { small: true, disabled: saving, onClick: () => setAddSkill(null) }, '取消'),
+            h(Btn, { small: true, primary: true, disabled: saving, onClick: submitSkill }, saving ? '保存中…' : create ? '创建' : '导入')
+          )
+        )
+      }
+
+      const renderAddMcp = () => {
+        if (!addMcp) return null
+        const stdio = addMcp.transport === 'stdio'
+        const update = (patch) => setAddMcp(Object.assign({}, addMcp, patch))
+        return h(
+          'div',
+          { style: formBox },
+          formTitle(
+            '添加 MCP 连接器',
+            h(Segmented, {
+              value: addMcp.transport,
+              onChange: (transport) => update({ transport }),
+              options: [
+                { id: 'stdio', label: 'stdio' },
+                { id: 'streamable-http', label: 'HTTP' },
+              ],
+            })
+          ),
+          h(
+            Field,
+            { key: 'name', label: '名称', hint: '1-32 位字母、数字、下划线或连字符；工具名为 mcp__<名称>__…' },
+            h(TextInput, { value: addMcp.name, mono: true, placeholder: 'filesystem', onChange: (v) => update({ name: v }) })
+          ),
+          stdio
+            ? [
+                h(
+                  Field,
+                  { key: 'command', label: '命令' },
+                  h(TextInput, { value: addMcp.command, mono: true, placeholder: 'npx', onChange: (v) => update({ command: v }) })
+                ),
+                h(
+                  Field,
+                  { key: 'args', label: '参数', hint: '空格分隔' },
+                  h(TextInput, {
+                    value: addMcp.args,
+                    mono: true,
+                    placeholder: '-y @modelcontextprotocol/server-filesystem D:\\work',
+                    onChange: (v) => update({ args: v }),
+                  })
+                ),
+                h(
+                  Field,
+                  { key: 'env', label: '环境变量', hint: '每行 KEY=VALUE，可留空' },
+                  h(TextArea, { value: addMcp.env, rows: 3, placeholder: 'TOKEN=…', onChange: (v) => update({ env: v }) })
+                ),
+              ]
+            : [
+                h(
+                  Field,
+                  { key: 'url', label: 'URL' },
+                  h(TextInput, {
+                    value: addMcp.url,
+                    mono: true,
+                    placeholder: 'http://127.0.0.1:3000/mcp',
+                    onChange: (v) => update({ url: v }),
+                  })
+                ),
+                h(
+                  Field,
+                  { key: 'headers', label: '请求头', hint: '每行 KEY=VALUE 或 KEY: VALUE，可留空' },
+                  h(TextArea, {
+                    value: addMcp.headers,
+                    rows: 3,
+                    placeholder: 'Authorization=Bearer …',
+                    onChange: (v) => update({ headers: v }),
+                  })
+                ),
+              ],
+          h(
+            'div',
+            { style: { display: 'flex', gap: 6, justifyContent: 'flex-end' } },
+            h(Btn, { small: true, disabled: saving, onClick: () => setAddMcp(null) }, '取消'),
+            h(Btn, { small: true, primary: true, disabled: saving, onClick: submitMcp }, saving ? '保存中…' : '保存')
+          )
+        )
+      }
+
       return h(
         'div',
         { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
         h(
           'div',
           { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
-          h(Tab, { active: tab === 'skills', onClick: () => setTab('skills') }, `技能 ${skills ? allSkills.length : '…'}`),
+          h(Tab, { active: tab === 'skills', onClick: () => setTab('skills') }, `技能 ${skills ? allSkills.length + extraSkills.length : '…'}`),
           h(Tab, { active: tab === 'mcp', onClick: () => setTab('mcp') }, `MCP ${mcp && mcp.servers ? mcp.servers.length : '…'}`),
           h('span', { style: { flex: 1 } }),
           h(Segmented, {
@@ -1334,6 +1803,19 @@ window.__ModuleLoader__.load({
               : null
           ),
           h('span', { style: { flex: 1 } }),
+          h(
+            Btn,
+            {
+              small: true,
+              primary: true,
+              disabled: busy || saving,
+              onClick: () => {
+                if (tab === 'skills') setAddSkill(addSkill ? null : Object.assign({}, BLANK_SKILL_FORM))
+                else setAddMcp(addMcp ? null : Object.assign({}, BLANK_MCP_FORM))
+              },
+            },
+            tab === 'skills' ? (addSkill ? '收起添加' : '添加技能') : addMcp ? '收起添加' : '添加连接器'
+          ),
           h(Btn, {
             small: true,
             disabled: busy || !layerReady,
@@ -1414,12 +1896,16 @@ window.__ModuleLoader__.load({
               ),
               (collections.skills || []).map((c) => renderCollectionRow('skills', c)),
               renderComposer('skills'),
+              renderAddSkill(),
               loading && !skills
                 ? h(Skeleton, null)
                 : error && !skills
                   ? null
-                  : !skills || allSkills.length === 0
-                    ? h(Empty, { title: q ? '没有匹配的技能' : '还没有技能', desc: q ? '换个关键词。' : '把技能放进 ~/.agents/skills 或 ~/.dsh/skills 后会出现在这里。' })
+                  : !skills || (allSkills.length === 0 && extraSkills.length === 0)
+                    ? h(Empty, {
+                        title: q ? '没有匹配的技能' : '还没有技能',
+                        desc: q ? '换个关键词。' : '点「添加技能」新建技能或导入目录；预设和插件提供的技能也会列在这里。',
+                      })
                     : renderCategoryGroups()
             )
           : h(
@@ -1437,12 +1923,16 @@ window.__ModuleLoader__.load({
               ),
               (collections.mcp || []).map((c) => renderCollectionRow('mcp', c)),
               renderComposer('mcp'),
+              renderAddMcp(),
               loading && !mcp
                 ? h(Skeleton, null)
                 : error && !mcp
                   ? null
                   : !mcp || mcpServers.length === 0
-                    ? h(Empty, { title: q ? '没有匹配的连接器' : '还没有 MCP 连接器', desc: q ? '换个关键词。' : '在 DSH 的 MCP 配置里添加服务后，这里会列出它们。' })
+                    ? h(Empty, {
+                        title: q ? '没有匹配的连接器' : '还没有 MCP 连接器',
+                        desc: q ? '换个关键词。' : '点「添加连接器」把 stdio 命令或 HTTP 端点写进 DSH 的 MCP 配置。',
+                      })
                     : h(
                       'div',
                       { style: { display: 'flex', flexDirection: 'column', gap: 4, marginTop: 4 } },
@@ -1503,7 +1993,7 @@ window.__ModuleLoader__.load({
                                       key: `mcp:${server.name}`,
                                       style: {
                                         display: 'grid',
-                                        gridTemplateColumns: 'minmax(0,1fr) auto',
+                                        gridTemplateColumns: 'minmax(0,1fr) auto auto',
                                         alignItems: 'center',
                                         gap: 8,
                                         minHeight: 30,
@@ -1523,7 +2013,10 @@ window.__ModuleLoader__.load({
                                       disabled: !layerReady || busy || (!server.supported && server.gate === 'on'),
                                       label: `${server.name}：${server.gate === 'on' ? '开启' : '关闭'}`,
                                       onChange: (on) => toggleMcp([server.name], on),
-                                    })
+                                    }),
+                                    configuredMcp.has(server.name)
+                                      ? renderDelete(server.name, () => removeMcp(server))
+                                      : h('span', { style: { width: 1 } })
                                   )
                                 )
                               )
@@ -1535,7 +2028,7 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { style: { fontSize: 11, color: C.text2, lineHeight: 1.8, marginTop: 2 } },
-          '「组合」只保存在本浏览器，不会修改磁盘上的技能文件；技能与 MCP 的开关结果仍写入 ~/.dsh/skillhub。'
+          '「组合」只保存在本浏览器；技能开关写入 ~/.dsh/skillhub，新增或删除 MCP 连接器写入 profile 的 mcp-manager 配置。'
         )
       )
     }
@@ -1901,8 +2394,8 @@ window.__ModuleLoader__.load({
       id: 'skillhub',
       name: { zh: '技能与 MCP', en: 'Skills & MCP' },
       desc: {
-        zh: '统一管理本机技能、技能包与 MCP 连接器，可按组批量开关',
-        en: 'Manage local skills, skill packs and MCP connectors, with grouped bulk switches',
+        zh: '统一管理本机技能、技能包与 MCP 连接器：分类开关、添加与删除',
+        en: 'Manage local skills, skill packs and MCP connectors with category switches, add and delete',
       },
       order: 20,
       pluginName: 'dsh-ext-skillhub',
