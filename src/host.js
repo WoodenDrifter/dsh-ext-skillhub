@@ -1,9 +1,16 @@
 import { homedir } from "node:os";
+import { createRequire } from "node:module";
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
-import z from "@deepseek-ai/schemastery";
+import { pathToFileURL } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
-import { scopeOf } from "@deepseek-ai/dsh-scope";
+// Local directory bundles can live outside the installation's node_modules tree.
+// Resolve shared runtime dependencies from the running DSH, not a second copy.
+const runtimeRequire = process.env.DSH_INSTALL_DIR
+	? createRequire(join(process.env.DSH_INSTALL_DIR, "package.json"))
+	: createRequire(process.argv[1] && isAbsolute(process.argv[1]) ? process.argv[1] : import.meta.url);
+const { default: z } = await import(pathToFileURL(runtimeRequire.resolve("@deepseek-ai/schemastery")).href);
+const { scopeOf } = await import(pathToFileURL(runtimeRequire.resolve("@deepseek-ai/dsh-scope")).href);
 //#region lib/types/propagation.js
 /** Legacy documents retain their current values until the next relevant write. */
 function readPropagationMetadata(raw, path) {
@@ -1573,7 +1580,9 @@ function mcpEntry(body) {
 	}
 	if (transport === "streamable-http") {
 		const url = typeof body["url"] === "string" ? body["url"].trim() : "";
-		if (url === "") throw new ClientError("a streamable-http connector requires a url");
+		let endpoint;
+		try { endpoint = new URL(url); } catch { throw new ClientError("a streamable-http connector requires a valid URL"); }
+		if (endpoint.protocol !== "http:" && endpoint.protocol !== "https:") throw new ClientError("MCP URL must be http or https");
 		return {
 			name,
 			entry: {
@@ -1940,6 +1949,19 @@ function defaultDshHome() {
 function defaultStoreDir() {
 	return join(env("DSH_HOME") ?? join(homedir(), ".dsh"), "skillhub");
 }
+function isOfficialSystemSkill(skill) {
+	if (skill.name === "diagnose-windows-sandbox-acl") return skill.provider === "dsh-windows-acl" && skill.source === "bundled";
+	if (skill.name !== "dsh-doc" || typeof skill.path !== "string") return false;
+	try {
+		const anchor = env("DSH_INSTALL_DIR");
+		if (!anchor) return false;
+		const require = createRequire(join(anchor, "package.json"));
+		const packagePath = require.resolve("@deepseek-ai/dsh-agent-preset/package.json");
+		return realpathSync(skill.path) === realpathSync(join(dirname(packagePath), "skills", "dsh-doc", "SKILL.md"));
+	} catch {
+		return false;
+	}
+}
 function apply(ctx, config) {
 	console.log("[dsh-ext-skillhub] loaded");
 	let settingsRef;
@@ -1985,7 +2007,10 @@ function apply(ctx, config) {
 		},
 		async add(name, entry) {
 			if (settingsRef === void 0) throw new ClientError("MCP settings are not writable in this profile");
-			await settingsRef.update("mcp-manager", { servers: { [name]: entry } });
+			const row = settingsRef.describe().find((item) => item.ns === "mcp-manager");
+			if (!row) throw new ClientError("MCP manager settings are unavailable");
+			if (Object.hasOwn(row.value?.servers ?? {}, name) || liveMcpServers(ctx).includes(name)) throw new ClientError("MCP server already exists; choose another name");
+			await settingsRef.update("mcp-manager", { servers: { [name]: entry } }, row.revision);
 		},
 		async remove(name) {
 			if (settingsRef === void 0) throw new ClientError("MCP settings are not writable in this profile");
@@ -2024,6 +2049,7 @@ function apply(ctx, config) {
 			description: skill.description,
 			provider: skill.provider,
 			source: skill.source,
+			officialSystem: isOfficialSystemSkill(skill),
 			modelInvocable: skill.invocation.modelInvocable,
 			userInvocable: skill.invocation.userInvocable
 		}));

@@ -182,7 +182,7 @@ window.__ModuleLoader__.load({
       return collectSkills(nodes).length
     }
 
-    // 分类只看技能自身的名称、来源与描述关键词，未知技能落到「其他」。
+    // 未匹配分类且未加入手动组合的技能显示在「未分组」。
     function skillNameOf(skill) {
       return `${skill.name || ''} ${skill.provider || ''}`
     }
@@ -192,12 +192,15 @@ window.__ModuleLoader__.load({
       { id: 'office', label: '办公文档', test: (s) => /office|docx|pptx|xlsx|powerpoint|文档/i.test(skillNameOf(s)) },
       { id: 'writing', label: '写作', test: (s) => /humanizer|prose|rewrite|natural|润色|去\s*AI|文风/i.test(`${skillNameOf(s)} ${s.description || ''}`) },
       { id: 'quality', label: '代码质量', test: (s) => /code-quality|code quality|review|audit|refactor|lint|重构|审查/i.test(skillNameOf(s)) },
-      { id: 'system', label: '系统与文档', test: (s) => /dsh-doc|diagnose|find-skill|prompt|提示词|系统/i.test(skillNameOf(s)) },
+      // Verified against the official packages shipped with DSH 0.2.2-rc.5.
+      // Keyword matches such as "prompt" do not prove an official origin.
+      { id: 'system', label: '系统提示词', test: (s) => s.officialSystem === true },
     ]
 
-    const CATEGORY_OTHER = { id: 'other', label: '其他' }
+    const CATEGORY_OTHER = { id: 'other', label: '未分组' }
 
     function categoryOf(skill) {
+      if (skill.forceUngrouped && !skill.officialSystem) return CATEGORY_OTHER
       for (const rule of CATEGORY_RULES) {
         if (rule.test(skill)) return { id: rule.id, label: rule.label }
       }
@@ -231,6 +234,7 @@ window.__ModuleLoader__.load({
           description: skill.description || '',
           provider: skill.provider || '',
           source: skill.source || '',
+          officialSystem: skill.officialSystem === true,
           external: true,
           gate: 'on',
         }))
@@ -309,24 +313,63 @@ window.__ModuleLoader__.load({
     }
 
     // ---------------- 组合（本地） ----------------
+    function uniqueMembers(members, kind, skills = []) {
+      const names = new Map(skills.map((skill) => [skill.id, skill.name]))
+      const seen = new Set()
+      return (Array.isArray(members) ? members : []).filter((id) => {
+        if (typeof id !== 'string' || !id.trim()) return false
+        const key = kind === 'skills' && names.has(id) ? `name:${names.get(id)}` : `id:${id}`
+        if (seen.has(key)) return false
+        seen.add(key)
+        return true
+      })
+    }
+
+    function selectMember(members, id, kind, skills) {
+      const name = kind === 'skills' ? skills.find((skill) => skill.id === id)?.name : undefined
+      const kept = members.filter((member) => member !== id && (!name || skills.find((skill) => skill.id === member)?.name !== name))
+      return uniqueMembers([...kept, id], kind, skills)
+    }
+
+    function categorySkills(skills, collections) {
+      const assigned = new Set((collections.skills || []).flatMap((group) => group.members || []))
+      const names = new Set(skills.filter((skill) => assigned.has(skill.id)).map((skill) => skill.name))
+      const ungrouped = new Set(collections.ungrouped || [])
+      return skills.filter((skill) => !assigned.has(skill.id) && !names.has(skill.name))
+        .map((skill) => ungrouped.has(skill.id) ? { ...skill, forceUngrouped: true } : skill)
+    }
+
+    function withoutMember(collections, kind, groupId, member) {
+      const next = { ...collections, [kind]: (collections[kind] || []).map((group) => group.id === groupId
+        ? { ...group, members: group.members.filter((id) => id !== member) } : group) }
+      if (kind === 'skills') next.ungrouped = [...new Set([...(collections.ungrouped || []), member])]
+      return next
+    }
+
+    function normalizeCollections(value) {
+      const result = { skills: [], mcp: [], ungrouped: uniqueMembers(value?.ungrouped, 'skills') }
+      for (const kind of ['skills', 'mcp']) {
+        const rows = value && Array.isArray(value[kind]) ? value[kind] : []
+        result[kind] = rows.filter((row) => row && typeof row.id === 'string').map((row) => ({
+          ...row,
+          name: typeof row.name === 'string' ? row.name : '',
+          members: (Array.isArray(row.members) ? row.members : []).filter((id) => typeof id === 'string' && id.trim()),
+        }))
+      }
+      return result
+    }
+
     function loadCollections() {
       try {
-        const raw = localStorage.getItem(COLLECTION_KEY)
-        if (!raw) return { skills: [], mcp: [] }
-        const parsed = JSON.parse(raw)
-        return {
-          skills: Array.isArray(parsed.skills) ? parsed.skills : [],
-          mcp: Array.isArray(parsed.mcp) ? parsed.mcp : [],
-        }
+        return normalizeCollections(JSON.parse(localStorage.getItem(COLLECTION_KEY) || '{}'))
       } catch {
         return { skills: [], mcp: [] }
       }
     }
 
     function saveCollections(next) {
-      try {
-        localStorage.setItem(COLLECTION_KEY, JSON.stringify(next))
-      } catch {}
+      // Let the caller report quota/privacy failures before changing visible state.
+      localStorage.setItem(COLLECTION_KEY, JSON.stringify(next))
     }
 
     // ---------------- 添加 / 删除 ----------------
@@ -344,7 +387,35 @@ window.__ModuleLoader__.load({
 
     function parseArgsText(text) {
       const trimmed = String(text || '').trim()
-      return trimmed === '' ? [] : trimmed.split(/\s+/)
+      if (!trimmed) return []
+      if (trimmed.startsWith('[')) {
+        let args
+        try { args = JSON.parse(trimmed) } catch { throw new Error('参数 JSON 格式错误，请填写字符串数组') }
+        if (!Array.isArray(args) || args.some((arg) => typeof arg !== 'string')) throw new Error('参数必须是 JSON 字符串数组')
+        return args
+      }
+      const args = []
+      let value = ''
+      let quote = ''
+      let started = false
+      for (const char of trimmed) {
+        if (quote) {
+          if (char === quote) quote = ''
+          else value += char
+          started = true
+        } else if (char === '"' || char === "'") {
+          quote = char
+          started = true
+        } else if (/\s/.test(char)) {
+          if (started) { args.push(value); value = ''; started = false }
+        } else {
+          value += char
+          started = true
+        }
+      }
+      if (quote) throw new Error('参数中的引号未闭合')
+      if (started) args.push(value)
+      return args
     }
 
     function parseHeadersText(text) {
@@ -544,8 +615,9 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function TextInput({ value, onChange, placeholder, mono }) {
+    function TextInput({ value, onChange, placeholder, mono, ...props }) {
       return h('input', {
+        ...props,
         type: 'text',
         value: value || '',
         placeholder,
@@ -567,8 +639,9 @@ window.__ModuleLoader__.load({
       })
     }
 
-    function TextArea({ value, onChange, placeholder, rows }) {
+    function TextArea({ value, onChange, placeholder, rows, ...props }) {
       return h('textarea', {
+        ...props,
         value: value || '',
         placeholder,
         rows: rows || 4,
@@ -591,10 +664,11 @@ window.__ModuleLoader__.load({
       })
     }
 
-    function SelectBox({ value, onChange, options }) {
+    function SelectBox({ value, onChange, options, ...props }) {
       return h(
         'select',
         {
+          ...props,
           value,
           onChange: (e) => onChange(e.target.value),
           style: {
@@ -615,12 +689,13 @@ window.__ModuleLoader__.load({
     }
 
     function Field({ label, hint, children }) {
+      const id = React.useId()
       return h(
         'div',
         { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
-        h('span', { style: { fontSize: 11.5, color: C.text2 } }, label),
-        children,
-        hint ? h('span', { style: { fontSize: 11, color: C.text2, opacity: 0.8 } }, hint) : null
+        h('label', { htmlFor: id, style: { fontSize: 11.5, color: C.text2 } }, label),
+        React.cloneElement(children, { id, 'aria-describedby': hint ? `${id}-hint` : undefined }),
+        hint ? h('span', { id: `${id}-hint`, style: { fontSize: 11, color: C.text2, opacity: 0.8 } }, hint) : null
       )
     }
 
@@ -878,8 +953,14 @@ window.__ModuleLoader__.load({
       }, [notice])
 
       const persistCollections = useCallback((next) => {
-        setCollections(next)
-        saveCollections(next)
+        try {
+          saveCollections(next)
+          setCollections(next)
+          return true
+        } catch (e) {
+          setError(`组合未保存：${e.message || String(e)}`)
+          return false
+        }
       }, [])
 
       const toggleSkills = useCallback(
@@ -1004,8 +1085,11 @@ window.__ModuleLoader__.load({
         setError(null)
         try {
           if (addSkill.mode === 'import') {
+            if (!addSkill.path.trim()) throw new Error('请填写技能目录路径')
             await postJson('/install', { sourceDir: addSkill.path.trim(), home: addSkill.home })
           } else {
+            if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(addSkill.name.trim())) throw new Error('技能名称仅允许小写字母、数字和单个连字符')
+            if (!addSkill.description.trim() || !addSkill.content.trim()) throw new Error('请填写技能描述和正文')
             await postJson('/skill/create', {
               name: addSkill.name.trim(),
               description: addSkill.description.trim(),
@@ -1030,12 +1114,18 @@ window.__ModuleLoader__.load({
         setSaving(true)
         setError(null)
         try {
+          if (!/^[A-Za-z0-9_-]{1,32}$/.test(addMcp.name.trim())) throw new Error('MCP 名称需要 1–32 位字母、数字、下划线或连字符')
+          if (((mcp && mcp.servers) || []).some((server) => server.name === addMcp.name.trim()) || ((mcp && mcp.configured) || []).includes(addMcp.name.trim())) throw new Error('同名 MCP 已存在，请更换名称，避免覆盖配置')
           const body = { name: addMcp.name.trim(), transport: addMcp.transport, enabled: true }
           if (addMcp.transport === 'stdio') {
+            if (!addMcp.command.trim()) throw new Error('请填写启动命令')
             body.command = addMcp.command.trim()
             body.args = parseArgsText(addMcp.args)
             body.env = parseEnvText(addMcp.env)
           } else {
+            let endpoint
+            try { endpoint = new URL(addMcp.url.trim()) } catch { throw new Error('请填写有效的 HTTP URL') }
+            if (!['http:', 'https:'].includes(endpoint.protocol)) throw new Error('MCP URL 仅支持 http 或 https')
             body.url = addMcp.url.trim()
             body.headers = parseHeadersText(addMcp.headers)
           }
@@ -1049,7 +1139,7 @@ window.__ModuleLoader__.load({
         } finally {
           setSaving(false)
         }
-      }, [addMcp, saving, layer, load])
+      }, [addMcp, saving, layer, load, mcp])
 
       const allSkills = useMemo(() => (skills ? collectSkills(skills.tree) : []), [skills])
       const extraSkills = useMemo(() => externalRows(external, allSkills), [external, allSkills])
@@ -1078,7 +1168,7 @@ window.__ModuleLoader__.load({
         setExpanded((current) => Object.assign({}, current, { [key]: !(current[key] ?? true) }))
       }, [])
 
-      const renderDelete = (name, onClick) =>
+      const renderDelete = (name, onClick, label = '删除') =>
         h(
           'button',
           {
@@ -1102,10 +1192,26 @@ window.__ModuleLoader__.load({
               opacity: busy ? 0.4 : 0.85,
             },
           },
-          '删除'
+          label
         )
 
-      const renderSkillLeaf = (skill, depth, label) =>
+      const moveOut = (skill, collection) => {
+        const next = collection
+          ? withoutMember(collections, 'skills', collection.id, skill.id)
+          : { ...collections, ungrouped: [...new Set([...(collections.ungrouped || []), skill.id])] }
+        if (persistCollections(next)) {
+          setNotice(`已将「${skill.name}」移出分组，技能文件与开关状态不变`)
+          if (collection) setComposer((current) => current?.kind === 'skills' && current.editId === collection.id
+            ? { ...current, members: current.members.filter((id) => id !== skill.id) } : current)
+        }
+      }
+
+      const renderMoveOut = (skill, collection) => h(Btn, {
+        small: true, disabled: busy || saving,
+        onClick: () => moveOut(skill, collection),
+      }, '移出分组')
+
+      const renderSkillLeaf = (skill, depth, label, collection) =>
         h(
           'div',
           {
@@ -1140,7 +1246,10 @@ window.__ModuleLoader__.load({
             label: `${skill.name}：${skill.gate === 'on' ? '开启' : '关闭'}`,
             onChange: (on) => toggleSkills([skill.id], on),
           }),
-          renderDelete(skill.name, () => removeSkill(skill))
+          h('div', { style: { display: 'flex', gap: 7, alignItems: 'center', flexWrap: 'wrap', justifyContent: 'flex-end' } },
+            collection || categoryOf(skill).id !== 'other' ? renderMoveOut(skill, collection) : null,
+            renderDelete(`技能 ${skill.name}`, () => removeSkill(skill), '删除技能')
+          )
         )
 
       const renderExternalLeaf = (skill, depth) =>
@@ -1171,10 +1280,11 @@ window.__ModuleLoader__.load({
               skill.name
             )
           ),
-          h(
-            'span',
-            { title: `由 ${skill.provider || '插件'} 提供，无法在这里开关或删除` },
-            h(Pill, { tone: '' }, skill.provider || '插件')
+          h('div', { style: { display: 'flex', gap: 7, alignItems: 'center', flexWrap: 'wrap' } },
+            !skill.officialSystem && categoryOf(skill).id !== 'other' ? renderMoveOut(skill) : null,
+            h('span', { title: `由 ${skill.provider || '插件'} 提供，无法在这里开关或删除` },
+              h(Pill, { tone: '' }, skill.provider || '插件')
+            )
           )
         )
 
@@ -1267,11 +1377,10 @@ window.__ModuleLoader__.load({
       }
 
       const renderCategoryGroups = () => {
-        const managedVisible = q ? allSkills.filter((skill) => matchesSkill(skill, q)) : allSkills
-        const extraVisible = q ? extraSkills.filter((skill) => matchesSkill(skill, q)) : extraSkills
-        const groups = groupByCategory(managedVisible.concat(extraVisible))
+        const visible = categorySkills(allSkills.concat(extraSkills), collections).filter((skill) => matchesSkill(skill, q))
+        const groups = groupByCategory(visible)
         if (groups.length === 0) {
-          return h(Empty, { title: '没有匹配的技能', desc: '换个关键词试试。' })
+          return h(Empty, { title: q ? '没有匹配的未分组技能' : '技能均已归入上方组合', desc: q ? '请查看上方组合的搜索结果，或换个关键词。' : '展开组合查看成员；移出分组后会显示在「未分组」。' })
         }
         return h(
           'div',
@@ -1407,17 +1516,28 @@ window.__ModuleLoader__.load({
       const renderCollectionRow = (kind, collection) => {
         if (!collection) return null
         const members = Array.isArray(collection.members) ? collection.members : []
+        const clean = uniqueMembers(members, kind, allSkills)
+        const duplicates = members.length - clean.length
         const gate =
           kind === 'skills'
-            ? gateOfGates(members.map((id) => skillGateById.get(id)))
-            : gateOfGates(members.map((name) => mcpGateByName.get(name)))
+            ? gateOfGates(clean.map((id) => skillGateById.get(id)))
+            : gateOfGates(clean.map((name) => mcpGateByName.get(name)))
         const present =
-          kind === 'skills' ? members.filter((id) => skillGateById.has(id)) : members.filter((name) => mcpGateByName.has(name))
-        const missing = members.length - present.length
+          kind === 'skills' ? clean.filter((id) => skillGateById.has(id)) : clean.filter((name) => mcpGateByName.has(name))
+        const missing = clean.length - present.length
+        const openKey = `collection:${kind}:${collection.id}`
+        const open = q !== '' || (expanded[openKey] ?? true)
+        const rows = kind === 'skills' ? allSkills : ((mcp && mcp.servers) || [])
+        const byId = new Map(rows.map((row) => [kind === 'skills' ? row.id : row.name, row]))
+        const visibleMembers = clean.filter((id) => !q || String(collection.name).toLowerCase().includes(q) ||
+          (kind === 'skills' ? matchesSkill(byId.get(id) || { name: id }, q) : id.toLowerCase().includes(q)))
+        if (q && !visibleMembers.length && !String(collection.name).toLowerCase().includes(q)) return null
         return h(
+          'section',
+          { key: openKey, style: { marginBottom: 8 } },
+          h(
           'div',
           {
-            key: `collection:${collection.id}`,
             style: {
               display: 'grid',
               gridTemplateColumns: 'minmax(0,1fr) auto auto',
@@ -1434,13 +1554,28 @@ window.__ModuleLoader__.load({
           h(
             'div',
             { style: { minWidth: 0, display: 'flex', alignItems: 'center', gap: 7 } },
-            h('span', { style: { fontSize: 12.5, fontWeight: 600, color: C.text, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, collection.name || '未命名组合'),
-            h(Pill, { tone: '' }, `${members.length} 项`),
+            h('button', {
+              type: 'button', onClick: () => toggleNodeOpen(openKey),
+              'aria-expanded': open, 'aria-label': `${open ? '收起' : '展开'}组合 ${collection.name || '未命名组合'}`,
+              style: { display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0, padding: 0, border: 'none', color: C.text, background: 'transparent', cursor: 'pointer', font: 'inherit' },
+            },
+              h(IconChevron, { open }),
+              h('span', { style: { fontSize: 12.5, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, collection.name || '未命名组合')
+            ),
+            h(Pill, { tone: '' }, `${clean.length} 项`),
+            duplicates > 0 ? h(Pill, { tone: 'warn' }, `重复 ${duplicates}`) : null,
             missing > 0 ? h(Pill, { tone: 'warn' }, `缺失 ${missing}`) : null
           ),
           h(
             'div',
-            { style: { display: 'flex', gap: 3 } },
+            { style: { display: 'flex', gap: 3, flexWrap: 'wrap', justifyContent: 'flex-end' } },
+            duplicates > 0 ? h(Btn, {
+              small: true,
+              onClick: () => {
+                const next = { ...collections, [kind]: collections[kind].map((row) => row.id === collection.id ? { ...row, members: clean } : row) }
+                if (persistCollections(next)) setNotice(`已从「${collection.name}」剔出 ${duplicates} 个重复项`)
+              },
+            }, '剔出重复') : null,
             h(Btn, {
               small: true,
               onClick: () =>
@@ -1454,13 +1589,14 @@ window.__ModuleLoader__.load({
             h(Btn, {
               small: true,
               onClick: () => {
-                if (!window.confirm(`删除组合「${collection.name || '未命名组合'}」？`)) return
+                if (!window.confirm(`删除组合「${collection.name || '未命名组合'}」？\n\n仅删除分组，技能文件和 MCP 配置保留。`)) return
                 const next = Object.assign({}, collections, {
                   [kind]: (collections[kind] || []).filter((c) => c.id !== collection.id),
                 })
+                if (kind === 'skills') next.ungrouped = [...new Set([...(collections.ungrouped || []), ...members])]
                 persistCollections(next)
               },
-            }, '删除')
+            }, '删除组合')
           ),
           h(Switch, {
             state: gate,
@@ -1469,6 +1605,22 @@ window.__ModuleLoader__.load({
             onChange: (on) =>
               kind === 'skills' ? toggleSkills(present, on) : toggleMcp(present, on),
           })
+          ),
+          open ? h('div', { style: { padding: '2px 0 4px 12px', borderLeft: `1px solid ${C.line2}` } },
+            visibleMembers.length === 0 ? h('div', { style: { color: C.text2, fontSize: 12, padding: 8 } }, '组合暂无成员，点「编辑」添加。') :
+            visibleMembers.map((id) => {
+              const member = byId.get(id)
+              if (kind === 'skills' && member) return renderSkillLeaf(member, 1, undefined, collection)
+              return h('div', { key: id, style: { display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', padding: '5px 8px' } },
+                h('span', { style: { flex: 1, minWidth: 100, overflowWrap: 'anywhere', fontSize: 12, color: member ? C.text : C.warn } }, member ? id : `缺失：${id}`),
+                member ? h(Switch, { state: member.gate, disabled: busy || !layerReady || (!member.supported && member.gate === 'on'), label: `${id}：开关`, onChange: (on) => toggleMcp([id], on) }) : null,
+                h(Btn, { small: true, disabled: busy || saving, onClick: () => {
+                  if (persistCollections(withoutMember(collections, kind, collection.id, id))) setNotice('已移出组合，原资源保留')
+                } }, '移出分组'),
+                kind === 'mcp' && member && configuredMcp.has(id) ? renderDelete(id, () => removeMcp(member), '删除连接器') : null
+              )
+            })
+          ) : null
         )
       }
 
@@ -1476,8 +1628,14 @@ window.__ModuleLoader__.load({
         if (!composer || composer.kind !== kind) return null
         const pool =
           kind === 'skills'
-            ? allSkills.map((s) => ({ id: s.id, label: s.name, home: s.home }))
-            : ((mcp && mcp.servers) || []).map((s) => ({ id: s.name, label: s.name, home: s.tools }))
+            ? allSkills.map((s) => ({ id: s.id, label: s.name, detail: `${s.home} · ${s.path || s.id}` }))
+            : ((mcp && mcp.servers) || []).map((s) => ({ id: s.name, label: s.name, detail: `${s.tools} tools` }))
+        const byId = new Map(pool.map((item) => [item.id, item]))
+        const cleaned = uniqueMembers(composer.members, kind, allSkills)
+        const duplicates = composer.members.length - cleaned.length
+        const missing = cleaned.filter((id) => !byId.has(id))
+        const memberQuery = (composer.query || '').trim().toLowerCase()
+        const candidates = pool.filter((item) => `${item.label} ${item.detail}`.toLowerCase().includes(memberQuery))
         return h(
           'div',
           {
@@ -1492,6 +1650,7 @@ window.__ModuleLoader__.load({
           h('div', { style: { fontSize: 12.5, fontWeight: 600, marginBottom: 8 } }, composer.editId ? '编辑组合' : '新建组合'),
           h('input', {
             value: composer.name,
+            'aria-label': '组合名称',
             onChange: (e) => setComposer(Object.assign({}, composer, { name: e.target.value })),
             placeholder: '组合名称，例如：浏览器工具',
             style: {
@@ -1509,12 +1668,28 @@ window.__ModuleLoader__.load({
               fontFamily: 'inherit',
             },
           }),
+          h('div', { style: { fontSize: 11.5, color: C.text2, marginBottom: 8 } },
+            `已选 ${cleaned.length} 项。移出仅修改本组合；选择同名项会替换旧来源，保存去重时保留先选项。`),
+          h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 } },
+            h(Btn, { small: true, disabled: duplicates === 0, onClick: () => setComposer({ ...composer, members: cleaned }) }, `剔出重复 (${duplicates})`),
+            h(Btn, { small: true, disabled: missing.length === 0, onClick: () => setComposer({ ...composer, members: cleaned.filter((id) => byId.has(id)) }) }, `移除缺失 (${missing.length})`)
+          ),
+          h('div', { style: { maxHeight: 150, overflow: 'auto', marginBottom: 8 } },
+            Array.from(new Set(composer.members)).map((id) => {
+              const item = byId.get(id)
+              return h('div', { key: id, style: { display: 'flex', gap: 8, alignItems: 'center', padding: '4px 0' } },
+                h('span', { title: item ? item.detail : id, style: { flex: 1, minWidth: 0, overflowWrap: 'anywhere', fontSize: 12, color: item ? C.text : C.warn } }, item ? `${item.label} · ${item.detail}` : `缺失：${id}`),
+                h(Btn, { small: true, onClick: () => setComposer({ ...composer, members: composer.members.filter((member) => member !== id) }) }, '移出')
+              )
+            })
+          ),
+          h(TextInput, { value: composer.query || '', placeholder: '搜索可添加成员的名称或路径', onChange: (value) => setComposer({ ...composer, query: value }) }),
           h(
             'div',
             { style: { maxHeight: 220, overflow: 'auto', border: `1px solid ${C.line2}`, borderRadius: 7, padding: '4px 6px', marginBottom: 8 } },
-            pool.length === 0
-              ? h('div', { style: { fontSize: 12, color: C.text2, padding: 6 } }, '暂无可选项')
-              : pool.map((item) =>
+            candidates.length === 0
+              ? h('div', { style: { fontSize: 12, color: C.text2, padding: 6 } }, loading ? '正在加载可选项…' : '暂无匹配的可选项')
+              : candidates.map((item) =>
                   h(
                     'label',
                     {
@@ -1526,13 +1701,15 @@ window.__ModuleLoader__.load({
                       checked: composer.members.indexOf(item.id) >= 0,
                       onChange: (e) => {
                         const members = e.target.checked
-                          ? composer.members.concat(composer.members.indexOf(item.id) >= 0 ? [] : [item.id])
+                          ? selectMember(composer.members, item.id, kind, allSkills)
                           : composer.members.filter((x) => x !== item.id)
                         setComposer(Object.assign({}, composer, { members }))
                       },
                     }),
-                    h('span', { style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, item.label),
-                    item.home ? h('span', { style: { marginLeft: 'auto', fontSize: 11, color: C.text2 } }, String(item.home)) : null
+                    h('span', { title: item.detail, style: { minWidth: 0, overflowWrap: 'anywhere' } },
+                      h('span', null, item.label),
+                      h('small', { style: { display: 'block', color: C.text2, fontSize: 11 } }, item.detail)
+                    )
                   )
                 )
           ),
@@ -1551,13 +1728,22 @@ window.__ModuleLoader__.load({
                   const list = (collections[kind] || []).slice()
                   if (composer.editId) {
                     const at = list.findIndex((c) => c.id === composer.editId)
-                    if (at >= 0) list[at] = Object.assign({}, list[at], { name, members: composer.members.slice() })
+                    if (at < 0) { setError('该组合已被删除，请取消编辑后重新创建'); return }
+                    list[at] = Object.assign({}, list[at], { name, members: cleaned })
                   } else {
-                    list.push({ id: `${kind}-${Date.now()}`, name, members: composer.members.slice() })
+                    list.push({ id: `${kind}-${Date.now()}`, name, members: cleaned })
                   }
                   next[kind] = list
-                  persistCollections(next)
-                  setComposer(null)
+                  if (kind === 'skills') {
+                    const previous = (collections.skills || []).find((row) => row.id === composer.editId)?.members || []
+                    const removed = previous.filter((id) => !cleaned.includes(id))
+                    next.ungrouped = [...new Set([...(collections.ungrouped || []), ...removed])].filter((id) => !cleaned.includes(id))
+                  }
+                  if (persistCollections(next)) {
+                    setExpanded((current) => ({ ...current, [`collection:${kind}:${composer.editId || list[list.length - 1].id}`]: true }))
+                    setNotice(`已保存组合「${name}」${duplicates ? `，剔出 ${duplicates} 个重复项` : ''}`)
+                    setComposer(null)
+                  }
                 },
               },
               '保存'
@@ -1604,6 +1790,7 @@ window.__ModuleLoader__.load({
               ],
             })
           ),
+          h('div', { style: { fontSize: 11.5, color: C.text2 } }, '写入所选本机技能目录；上方作用范围只控制开关，不限制新增文件的可见范围。'),
           create
             ? [
                 h(
@@ -1666,6 +1853,7 @@ window.__ModuleLoader__.load({
               ],
             })
           ),
+          h('div', { style: { fontSize: 11.5, color: C.text2 } }, '写入当前 profile 的 MCP 配置，保存后将启动连接；上方作用范围只控制工具开关。'),
           h(
             Field,
             { key: 'name', label: '名称', hint: '1-32 位字母、数字、下划线或连字符；工具名为 mcp__<名称>__…' },
@@ -1680,7 +1868,7 @@ window.__ModuleLoader__.load({
                 ),
                 h(
                   Field,
-                  { key: 'args', label: '参数', hint: '空格分隔' },
+                  { key: 'args', label: '参数', hint: '空格分隔，含空格的参数加引号；也可填写 JSON 字符串数组' },
                   h(TextInput, {
                     value: addMcp.args,
                     mono: true,
@@ -1727,7 +1915,8 @@ window.__ModuleLoader__.load({
 
       return h(
         'div',
-        { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
+        { className: 'skillhub-page', style: { display: 'flex', flexDirection: 'column', gap: 12 } },
+        h('style', null, `.skillhub-page :is(input, textarea, select, button):focus-visible { outline: 2px solid ${C.primary} !important; outline-offset: 2px; }`),
         h(
           'div',
           { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
@@ -1814,7 +2003,7 @@ window.__ModuleLoader__.load({
                 else setAddMcp(addMcp ? null : Object.assign({}, BLANK_MCP_FORM))
               },
             },
-            tab === 'skills' ? (addSkill ? '收起添加' : '添加技能') : addMcp ? '收起添加' : '添加连接器'
+            tab === 'skills' ? (addSkill ? '收起添加' : '手动添加 Skill') : addMcp ? '收起添加' : '手动添加 MCP'
           ),
           h(Btn, {
             small: true,
@@ -1846,8 +2035,8 @@ window.__ModuleLoader__.load({
                   fontSize: 12,
                   lineHeight: 1.6,
                   color: C.err,
-                  border: `1px solid ${C.err}44`,
-                  background: `${C.err}14`,
+                  border: `1px solid ${C.err}`,
+                  background: `color-mix(in srgb, ${C.err} 8%, transparent)`,
                   borderRadius: 8,
                   padding: '7px 10px',
                 },
@@ -1864,8 +2053,8 @@ window.__ModuleLoader__.load({
                   fontSize: 12,
                   lineHeight: 1.6,
                   color: C.ok,
-                  border: `1px solid ${C.ok}44`,
-                  background: `${C.ok}14`,
+                  border: `1px solid ${C.ok}`,
+                  background: `color-mix(in srgb, ${C.ok} 8%, transparent)`,
                   borderRadius: 8,
                   padding: '7px 10px',
                 },
@@ -2028,7 +2217,7 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { style: { fontSize: 11, color: C.text2, lineHeight: 1.8, marginTop: 2 } },
-          '「组合」只保存在本浏览器；技能开关写入 ~/.dsh/skillhub，新增或删除 MCP 连接器写入 profile 的 mcp-manager 配置。'
+          'SkillHub 1.3.1 ·「组合」只保存在本浏览器；移出和去重不会删除技能文件。技能开关写入 ~/.dsh/skillhub，新增或删除 MCP 连接器写入 profile 的 mcp-manager 配置。'
         )
       )
     }
@@ -2164,8 +2353,8 @@ window.__ModuleLoader__.load({
                   fontSize: 11.5,
                   lineHeight: 1.6,
                   color: C.err,
-                  border: `1px solid ${C.err}44`,
-                  background: `${C.err}14`,
+                  border: `1px solid ${C.err}`,
+                  background: `color-mix(in srgb, ${C.err} 8%, transparent)`,
                   borderRadius: 7,
                   padding: '6px 8px',
                 },
