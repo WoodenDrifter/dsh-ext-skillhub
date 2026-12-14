@@ -334,7 +334,7 @@ function installMcpVisibility(ctx, hub, discover = () => liveMcpServers(ctx)) {
 	const agents = /* @__PURE__ */ new Map();
 	let refreshing = false;
 	let disposed = false;
-	const names = () => tools.schemas().map((t) => t.name);
+	const names = () => tools.getAll().map((t) => t.name);
 	const identity = (agent) => ({
 		sessionId: agent.session?.id ?? agent.session?.header?.id ?? agent.id,
 		folder: agent.session?.header?.cwd
@@ -342,7 +342,7 @@ function installMcpVisibility(ctx, hub, discover = () => liveMcpServers(ctx)) {
 	const problematic = (server, servers) => {
 		if (servers.some((other) => other !== server && (server.startsWith(`${other}__`) || other.startsWith(`${server}__`)))) return true;
 		for (const agent of agents.keys()) try {
-			for (const tool of agent.ctx.get("tools").schemas(agent)) if (tool.name.startsWith(`mcp__${server}__`) && tools.get(tool.name) !== tools.get(tool.name, agent)) return true;
+			for (const tool of agent.ctx.get("tools").getAll(agent)) if (tool.name.startsWith(`mcp__${server}__`) && tools.get(tool.name) !== tools.get(tool.name, agent)) return true;
 		} catch {
 			return true;
 		}
@@ -1629,6 +1629,54 @@ function toggleTarget(body) {
 		on: body["on"]
 	};
 }
+/**
+ * dsh 0.3 removed `connection.requestRejection`. When the host fence is absent,
+ * fall back to a loopback/same-origin check (fail-closed) so /skillhub routes
+ * stay protected. Trusted non-loop hosts can be declared via DSH_SKILLHUB_TRUSTED_HOSTS.
+ */
+function makeRequestRejection(connection) {
+	const trusted = String(process.env.DSH_SKILLHUB_TRUSTED_HOSTS || "")
+		.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+	const loopback = (hn) => {
+		const h = String(hn || "").toLowerCase().replace(/^\[/, "").replace(/\]$/, "");
+		if (h === "localhost" || h.endsWith(".localhost") || h === "::1") return true;
+		const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+		return !!m && Number(m[1]) === 127 && [m[2], m[3], m[4]].every((x) => Number(x) <= 255);
+	};
+	const localRejection = (req) => {
+		try {
+			const headers = req?.headers || {};
+			let host;
+			try { host = new URL(`http://${String(headers.host || "")}`); } catch { return 403; }
+			if (!loopback(host.hostname)) {
+				const listed = trusted.some((e) => (e.includes(":") ? e === host.host.toLowerCase() : e === host.hostname.toLowerCase()));
+				if (!listed) return 403;
+			}
+			const site = String(headers["sec-fetch-site"] || "").toLowerCase();
+			if (site === "cross-site") return 403;
+			const origin = headers.origin;
+			if (typeof origin === "string" && origin && origin !== "null") {
+				let originUrl;
+				try { originUrl = new URL(origin); } catch { return 403; }
+				if (originUrl.host.toLowerCase() !== host.host.toLowerCase()) return 403;
+			}
+			return void 0;
+		} catch { return 403; }
+	};
+	const hostFence = connection && typeof connection.requestRejection === "function"
+		? (req) => connection.requestRejection(req)
+		: null;
+	if (!hostFence) console.warn("[dsh-ext-skillhub] connection.requestRejection unavailable; using built-in loopback/same-origin fence");
+	return (req) => {
+		const local = localRejection(req);
+		if (local !== void 0) return local;
+		if (!hostFence) return void 0;
+		try {
+			const code = hostFence(req);
+			return code === undefined || code === null || code === false ? void 0 : (typeof code === "number" ? code : 403);
+		} catch { return 403; }
+	};
+}
 function handleSkillHubHttp(hub, invalidate, requestRejection, mcp, extras = {}) {
 	const mcpConfig = extras.mcpConfig;
 	const externalSkills = extras.externalSkills;
@@ -2055,7 +2103,7 @@ function apply(ctx, config) {
 		}));
 	};
 	const connection = ctx.get("connection");
-	const handler = handleSkillHubHttp(hub, invalidate, (request) => connection === void 0 ? 401 : connection.requestRejection(request), mcp, {
+	const handler = handleSkillHubHttp(hub, invalidate, makeRequestRejection(connection), mcp, {
 		mcpConfig,
 		externalSkills
 	});
